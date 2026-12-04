@@ -1,4 +1,6 @@
 discord.py[voice]>=2.7.0
+# davey 0.2.x 는 discord.py 2.7.1 과 안 맞아서 음성 암호화(DAVE)가 영영 준비 안 됨 → 소리가 안 들림
+davey>=0.1.7,<0.2
 yt-dlp[default]>=2025.11.12
 spotipy>=2.24.0
 python-dotenv>=1.0.0

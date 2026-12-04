@@ -231,7 +231,7 @@ PC에서 코드 수정 → git push → (최대 5분) → 라즈베리파이가 
 | 분류 | 명령 |
 |---|---|
 | 재생 | `/play` `/playnext` `/search` `/skip` `/previous` `/pause` `/resume` `/stop` `/seek 1:23` `/join` `/leave` |
-| 채팅 신청 | `@봇 제목` · `!p 제목` (`!재생` `!노래`) · `/songchannel` 로 정한 채널엔 **제목·링크만** 써도 추가 (`#` `//` 로 시작하면 잡담) |
+| 채팅 신청 | `/songchannel` 로 정한 신청 채널에 **제목·링크만** 쓰면 추가 (`#` `//` 로 시작하면 잡담). 신청 채널이 정해지면 다른 채널의 채팅 신청은 안 받아요. 신청 채널이 없으면 어디서든 `@봇 제목` · `!p 제목` (`!재생` `!노래`) |
 | 대기열 | `/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay` `/songlist` (튼 곡·지금 곡·대기열을 링크와 함께 txt 파일로) |
 | 믹싱 | `/volume` `/crossfade 6` `/speed 1.2` `/pitch -3` `/tone bass:8 treble:-2` |
 | EQ | `/eq band` `/eq preset` `/eq show` |

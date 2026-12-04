@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("djbot")
 
 INVITE_PERMS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True,
-                                   read_message_history=True, manage_messages=True, add_reactions=True,
+                                   read_message_history=True, manage_messages=True, add_reactions=True, manage_channels=True,
                                    connect=True, speak=True, use_voice_activation=True)
 
 
