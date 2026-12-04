@@ -57,6 +57,14 @@ def build_embed(p: "GuildPlayer") -> discord.Embed:
     e.add_field(name="♾️ 자동재생", value="켬" if p.autoplay else "끔", inline=True)
     e.add_field(name="📯 효과음 볼륨", value=f"{round(p.mixer.sfx_volume * 100)}%", inline=True)
     e.add_field(name="📜 대기열", value=f"{len(p.queue)}곡", inline=True)
+    bpm, _ = p.dj_bpm()
+    key, cam = p.dj_key()
+    if bpm or key:
+        e.add_field(name="🎼 BPM · 키", value=" · ".join(x for x in (f"{bpm:g} BPM" if bpm else "", f"{key} ({cam})" if key else "") if x), inline=True)
+    if p.mixer.looper.active:
+        e.add_field(name="🔁 루프", value=f"{p.mixer.looper.beats:g}박", inline=True)
+    if p.mixer.recorder is not None:
+        e.add_field(name="⏺️ 녹음 중", value=f"{int(p.mixer.recorder.seconds // 60)}분", inline=True)
     e.add_field(name="🎛️ 이펙트", value=p.effects.describe()[:1024], inline=False)
     if p.queue:
         lines = [f"`{i}.` {q.display[:60]} `{fmt_time(q.duration)}`" for i, q in enumerate(p.queue[:4], 1)]

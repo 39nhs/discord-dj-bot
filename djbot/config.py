@@ -65,6 +65,7 @@ class Config:
     web_password: str | None = None
     open_browser: bool = True
     auto_start: bool = True
+    sponsorblock: bool = True
 
     @classmethod
     def load(cls) -> "Config":
@@ -95,6 +96,7 @@ class Config:
             web_password=os.getenv("WEB_PASSWORD", "").strip() or None,
             open_browser=_bool("WEB_OPEN_BROWSER", True),
             auto_start=_bool("AUTO_START", True),
+            sponsorblock=_bool("SPONSORBLOCK", True),
         )
 
 

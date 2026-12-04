@@ -40,6 +40,22 @@ class Store:
                 self._save()
             return ok
 
+    # ---- 저장한 재생목록 (셋리스트) ----
+    def playlists(self, gid: int) -> dict[str, list[dict]]:
+        return self.guild(gid).setdefault("playlists", {})
+
+    def save_playlist(self, gid: int, name: str, tracks: list[dict]) -> None:
+        with self._lock:
+            self.playlists(gid)[name] = tracks
+            self._save()
+
+    def delete_playlist(self, gid: int, name: str) -> bool:
+        with self._lock:
+            ok = self.playlists(gid).pop(name, None) is not None
+            if ok:
+                self._save()
+            return ok
+
     # ---- 설정 (볼륨/크로스페이드 등 기억) ----
     def setting(self, gid: int, key: str, default: Any = None) -> Any:
         return self.guild(gid)["settings"].get(key, default)

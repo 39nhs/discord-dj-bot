@@ -25,8 +25,9 @@ from .config import ROOT, Config, set_env_value
 from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, GENRES, SCENE_GENRE, SCENE_LABELS, EffectState
 
 _SCENE_STATES = {k: EffectState.from_dict(v).to_dict() for k, v in BUILTIN_SCENES.items()}
+from .deck import LOOP_BEATS
 from .launchpad import BUILTIN_KITS, PadBank
-from .player import BUILTIN_SFX, GuildPlayer
+from .player import BUILTIN_SFX, TRANSITIONS, GuildPlayer
 from .sources import ResolveError, Track
 from .storage import Store
 
@@ -36,6 +37,7 @@ WEB_DIR = ROOT / "web"
 COOKIE = "djkey"
 PRESET_NAME_RE = re.compile(r"^[\w가-힣 \-]{1,32}$")
 TOKEN_RE = re.compile(r"^[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}$")
+REC_NAME_RE = re.compile(r"^[\w가-힣-]+\.mp3$")
 
 
 class OpError(Exception):
@@ -157,6 +159,8 @@ def catalog() -> dict:
         "genres": [{"key": g["key"], "label": g["label"], "emoji": g["emoji"], "hue": g["hue"]} for g in GENRES],
         "eq_labels": EQ_LABELS,
         "eq_presets": {k: v for k, v in EQ_PRESETS.items()},
+        "loop_beats": LOOP_BEATS,
+        "transitions": [{"key": k, "label": v} for k, v in TRANSITIONS.items()],
     }
 
 
@@ -189,6 +193,7 @@ class WebServer:
         self._holds: dict[int, tuple[EffectState, list[str]]] = {}
         self._site: web.TCPSite | None = None
         self._loop_task: asyncio.Task | None = None
+        self._rec_cache: tuple[float, list] = (-1.0, [])
 
     @staticmethod
     def _load_key(data_dir: Path) -> str:
@@ -213,6 +218,7 @@ class WebServer:
         app.router.add_get("/", self.index)
         app.router.add_get("/ws", self.ws_handler)
         app.router.add_get("/static/{name}", self.static)
+        app.router.add_get("/rec/{name}", self.recording)
         self._app_runner = web.AppRunner(app, access_log=None)
         await self._app_runner.setup()
         self._site = web.TCPSite(self._app_runner, self.host, self.port)
@@ -285,6 +291,36 @@ class WebServer:
         if not p.is_file():
             raise web.HTTPNotFound()
         return web.FileResponse(p)
+
+    def _rec_dir(self) -> Path:
+        d = self.runner.cfg.data_dir / "recordings"
+        d.mkdir(exist_ok=True)
+        return d
+
+    async def recording(self, request: web.Request) -> web.StreamResponse:
+        if not self._authed(request):
+            raise web.HTTPForbidden()
+        name = request.match_info["name"]
+        p = self._rec_dir() / name
+        if not REC_NAME_RE.match(name) or not p.is_file():
+            raise web.HTTPNotFound()
+        from urllib.parse import quote
+        return web.FileResponse(p, headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+
+    def recordings(self) -> list[dict]:
+        d = self._rec_dir()
+        try:
+            mt = d.stat().st_mtime
+        except OSError:
+            return []
+        if self._rec_cache[0] == mt:
+            return self._rec_cache[1]
+        out = []
+        for f in sorted(d.glob("*.mp3"), key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
+            st = f.stat()
+            out.append({"name": f.name, "mb": round(st.st_size / 1e6, 1), "at": int(st.st_mtime)})
+        self._rec_cache = (mt, out)
+        return out
 
     def _origin_ok(self, request: web.Request) -> bool:
         origin = request.headers.get("Origin")
@@ -401,7 +437,13 @@ class WebServer:
                 "sfx_volume": store.setting(g.id, "sfx_volume", 80), "queue": [], "queue_len": 0,
                 "history_len": 0, "effects": EffectState().to_dict(), "presets": presets,
                 "sfx": [{"key": k, "label": v} for k, v in sfx.items()], "holding": [],
+                "dj": {"bpm": None, "key": None, "camelot": None, "analyzing": False, "filter": 0.0,
+                       "iso": [1.0, 1.0, 1.0], "kill": [False] * 3, "loop": {"on": False, "beats": None, "slip": False},
+                       "cues": [None] * 4, "rec": {"on": False, "sec": 0, "file": None},
+                       "sponsorblock": bool(store.setting(g.id, "sponsorblock", r.cfg.sponsorblock)),
+                       "playlists": [{"name": k, "count": len(v)} for k, v in sorted(store.playlists(g.id).items())]},
             }
+            st["recordings"] = self.recordings()
             return st
         hold = self._holds.get(g.id)
         st["player"] = {
@@ -416,7 +458,9 @@ class WebServer:
             "sfx": [{"key": k, "label": v} for k, v in p.sfx_names().items()],
             "holding": list(hold[1]) if hold else [],
             "scene": next((k for k, v in _SCENE_STATES.items() if v == p.effects.to_dict()), None),
+            "dj": p.dj_state(),
         }
+        st["recordings"] = self.recordings()
         st["pos"] = p.position() if p.current else None
         return st
 
@@ -781,6 +825,7 @@ class WebServer:
         p = self._player(c)
         self._holds.pop(p.guild.id, None)
         p.effects.reset()
+        p.mixer.bus.set(filter=0.0, iso=[1.0, 1.0, 1.0], kill=[False] * 3)
         await self._apply_soon(p)
         return "🧹 원래 소리로!"
 
@@ -838,6 +883,132 @@ class WebServer:
     async def op_sfx(self, c: Conn, d: dict) -> None:
         p = self._player(c, True)
         p.play_sfx(str(d.get("key", "")))
+
+    # ---- DJ 데크 (실시간) ----
+    @staticmethod
+    def _band(d: dict) -> int:
+        try:
+            b = int(d.get("band"))
+        except (TypeError, ValueError):
+            raise OpError("밴드 번호가 이상해요.")
+        if not 0 <= b < 3:
+            raise OpError("밴드 번호가 이상해요.")
+        return b
+
+    async def op_dj_filter(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.mixer.bus.set(filter=self._num(d, "v", -1, 1))
+
+    async def op_dj_iso(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        iso = list(p.mixer.bus.iso)
+        iso[self._band(d)] = self._num(d, "v", 0, 1.5)
+        p.mixer.bus.set(iso=iso)
+
+    async def op_dj_kill(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        kill = list(p.mixer.bus.kill)
+        kill[self._band(d)] = bool(d.get("on"))
+        p.mixer.bus.set(kill=kill)
+
+    async def op_dj_loop(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        try:
+            beats = float(d.get("beats"))
+        except (TypeError, ValueError):
+            raise OpError("루프 길이가 이상해요.")
+        p.loop_on(beats, slip=bool(d.get("slip")))
+
+    async def op_dj_loop_off(self, c: Conn, d: dict) -> None:
+        self._player(c).loop_off()
+
+    async def op_dj_transition(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        kind = str(d.get("kind", ""))
+        await p.transition(kind)
+        return f"{TRANSITIONS.get(kind, kind)} → 다음 곡"
+
+    async def op_dj_cue(self, c: Conn, d: dict) -> str | None:
+        p = self._player(c, True)
+        i = int(self._num(d, "i", 0, 3))
+        r = await p.cue(i)
+        return f"📍 핫큐 {i + 1} 저장" if r == "set" else None
+
+    async def op_dj_cue_clear(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        i = int(self._num(d, "i", 0, 3))
+        p.cue_clear(i)
+        return f"핫큐 {i + 1} 지움"
+
+    async def op_dj_bpm(self, c: Conn, d: dict) -> str | None:
+        p = self._player(c)
+        if d.get("bpm") is None:
+            p.set_bpm(None)
+            return "BPM 자동 분석으로 되돌렸어요."
+        p.set_bpm(self._num(d, "bpm", 40, 250))
+        return None
+
+    async def op_dj_bpm_scale(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        f = self._num(d, "f", 0.5, 2)
+        if f not in (0.5, 2.0):
+            raise OpError("×2 / ÷2 만 돼요.")
+        p.scale_bpm(f)
+
+    async def op_sponsorblock(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        on = bool(d.get("on"))
+        p.set_sponsorblock(on)
+        return "⏭️ 노래가 아닌 구간 자동 건너뛰기 켬" if on else "노래가 아닌 구간 건너뛰기 끔"
+
+    # ---- 녹음 ----
+    async def op_rec_start(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        path = p.start_recording()
+        return f"⏺️ 녹음 시작: {path.name}"
+
+    async def op_rec_stop(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        r = await asyncio.get_running_loop().run_in_executor(None, p.stop_recording)
+        if not r:
+            raise OpError("녹음 중이 아니에요.")
+        self._rec_cache = (-1.0, [])
+        m, sec = divmod(int(r[1]), 60)
+        return f"⏹️ 녹음 저장 ({m}분 {sec}초): {r[0].name}"
+
+    async def op_rec_delete(self, c: Conn, d: dict) -> str:
+        name = str(d.get("name", ""))
+        p = self._rec_dir() / name
+        if not REC_NAME_RE.match(name) or not p.is_file():
+            raise OpError("그런 녹음 파일이 없어요.")
+        for pl in (self._bot().manager.players.values() if self._bot() else []):
+            if pl.rec_file and pl.rec_file.name == name:
+                raise OpError("녹음 중인 파일은 지울 수 없어요.")
+        p.unlink()
+        self._rec_cache = (-1.0, [])
+        return f"🗑️ {name} 삭제"
+
+    # ---- 재생목록 저장 ----
+    async def op_pl_save(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        name = str(d.get("name", "")).strip()
+        if not PRESET_NAME_RE.match(name):
+            raise OpError("이름은 1~32자 한글/영문/숫자/공백/-_ 만 돼요.")
+        n = p.save_playlist(name)
+        return f"💾 재생목록 ‘{name}’ 저장 ({n}곡)"
+
+    async def op_pl_load(self, c: Conn, d: dict) -> str:
+        name = str(d.get("name", ""))
+        p = await self._ensure_voice(c)
+        n = await p.load_playlist(name)
+        return f"📂 ‘{name}’ {n}곡 추가"
+
+    async def op_pl_delete(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        name = str(d.get("name", ""))
+        if not self.runner.store.delete_playlist(p.guild.id, name):
+            raise OpError("그런 재생목록이 없어요.")
+        return f"🗑️ 재생목록 ‘{name}’ 삭제"
 
 
 class _nullctx:

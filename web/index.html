@@ -90,6 +90,7 @@
   <section class="card pads">
     <div class="pads-head">
       <div class="tabs" role="tablist">
+        <button role="tab" data-tab="dj">🎛️ DJ</button>
         <button role="tab" data-tab="fx" class="on">이펙트</button>
         <button role="tab" data-tab="lp">런치패드</button>
         <button role="tab" data-tab="scene">씬</button>
@@ -112,6 +113,58 @@
     </div>
     <div id="kitBar" class="kitbar" hidden></div>
     <div id="padGrid" class="pad-grid size-m"></div>
+    <div id="djDeck" class="djdeck" hidden>
+      <div class="dj-info">
+        <div class="readout"><small>BPM</small><b id="djBpm">--</b><span id="djBpmSrc"></span></div>
+        <div class="readout"><small>KEY</small><b id="djKey">--</b><span id="djCamelot"></span></div>
+        <div class="dj-taps">
+          <button type="button" class="btn" id="tapBtn" title="박자에 맞춰 4번 이상 누르세요 (T)">TAP</button>
+          <button type="button" class="btn small" data-bpmscale="0.5" title="BPM 반으로">÷2</button>
+          <button type="button" class="btn small" data-bpmscale="2" title="BPM 두 배로">×2</button>
+          <button type="button" class="btn small ghost" id="bpmAuto" title="자동 분석 값으로">자동</button>
+        </div>
+      </div>
+
+      <div class="dj-block">
+        <h3>필터 <small>왼쪽 = 먹먹하게(LPF) · 오른쪽 = 가볍게(HPF) · 더블클릭 = 가운데</small></h3>
+        <div class="filter-row"><span>LPF</span><input type="range" id="djFilter" min="-1" max="1" step="0.01" value="0" aria-label="DJ 필터"><span>HPF</span></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>아이솔레이터 <small>저·중·고음 따로 조절 · KILL = 완전히 빼기</small></h3>
+        <div class="iso" id="djIso"></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>루프 <small id="loopHint">박자 단위로 반복 · 다시 누르면 해제</small></h3>
+        <div class="seg" id="loopMode">
+          <button type="button" data-lmode="loop" class="on" title="누르면 반복 시작, 다시 누르면 해제 (곡은 멈춰 있음)">루프</button>
+          <button type="button" data-lmode="roll" title="누르고 있는 동안만 반복, 떼면 원래 흐름으로 (곡은 뒤에서 계속 흘러감)">롤</button>
+        </div>
+        <div class="loop-btns" id="loopBtns"></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>핫큐 <small>빈 칸 = 지금 위치 저장 · 누르면 그 위치로 · 오른쪽 클릭(길게) = 지우기</small></h3>
+        <div class="cues" id="djCues"></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>전환 → 다음 곡</h3>
+        <div class="trans-btns" id="djTrans"></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>녹음 <small>디스코드로 나가는 소리 그대로 MP3로 저장</small></h3>
+        <div class="rec-row">
+          <button type="button" class="btn rec" id="recBtn">⏺ 녹음</button>
+          <span id="recTime" class="rec-time"></span>
+        </div>
+        <ul class="rec-list" id="recList"></ul>
+      </div>
+
+      <label class="dj-toggle"><input type="checkbox" id="sbToggle"><span>유튜브 영상 속 <b>노래가 아닌 구간</b>(뮤비 앞뒤 멘트·영상 속 광고·구독 부탁) 자동 건너뛰기</span></label>
+    </div>
     <p class="hint" id="padHint">키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지</p>
   </section>
 
@@ -144,6 +197,7 @@
         <button class="btn small" data-op="shuffle" type="button" title="섞기">🔀 섞기</button>
         <button class="btn small" id="repeatBtn" type="button" title="반복">➡️ 반복 끔</button>
         <button class="btn small" id="autoBtn" type="button" title="대기열이 끝나면 비슷한 곡 자동 추가">♾️ 자동재생</button>
+        <button class="btn small" id="plBtn" type="button" title="재생목록 저장 / 불러오기">💾 재생목록</button>
         <button class="btn small ghost" data-op="q_clear" type="button">비우기</button>
       </div>
     </div>
@@ -209,6 +263,17 @@
       <button class="btn ghost" value="cancel" formnovalidate>취소</button>
       <button class="btn accent" value="ok">저장</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="plDlg" class="modal">
+  <form method="dialog" class="modal-body" id="plForm">
+    <h2>재생목록 (셋리스트)</h2>
+    <label>지금 곡 + 대기열을 이 이름으로 저장
+      <span class="pl-save"><input id="plName" maxlength="32" placeholder="예: 금요일 파티"><button class="btn accent" type="button" id="plSave">저장</button></span>
+    </label>
+    <ul class="pl-list" id="plList"></ul>
+    <div class="modal-actions"><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
   </form>
 </dialog>
 

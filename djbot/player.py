@@ -1,16 +1,21 @@
-"""서버(길드)별 플레이어: 대기열, 반복, 자동재생, 이펙트, 크로스페이드, 효과음."""
+"""서버(길드)별 플레이어: 대기열, 반복, 자동재생, 이펙트, 크로스페이드, 효과음, DJ 도구."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
+import re
 import time
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import aiohttp
 import discord
 
+from . import deck
 from .audio import FRAME_SEC, Mixer, PCMStream
 from .effects import EffectState
 from .launchpad import BufferStream, PadBank
@@ -44,6 +49,26 @@ BUILTIN_SFX: dict[str, tuple[str, str]] = {
     "rewind": ("⏪ 되감기", _lavfi(
         "0.25*sin(2*PI*(900*t-700*t*t)+6*sin(2*PI*28*t))+0.08*(random(0)*2-1)", 1.0, "afade=t=out:st=0.8:d=0.2")),
 }
+
+
+SB_URL = "https://sponsor.ajay.app/api/skipSegments"
+SB_CATS = ["music_offtopic", "sponsor", "selfpromo", "interaction"]
+REC_MAX_SEC = 3 * 3600
+TRANSITIONS = {"brake": "🛑 브레이크", "spinback": "⏪ 스핀백", "echo": "🌫️ 에코 아웃"}
+
+
+def track_key(t: Track) -> str:
+    return t.video_id or t.url or t.query or t.title
+
+
+def track_to_dict(t: Track) -> dict:
+    return {k: getattr(t, k) for k in ("title", "url", "query", "duration", "author", "thumbnail", "source", "video_id")}
+
+
+def track_from_dict(d: dict) -> Track:
+    return Track(title=str(d.get("title") or "?"), url=d.get("url"), query=d.get("query"),
+                 duration=d.get("duration"), author=d.get("author"), thumbnail=d.get("thumbnail"),
+                 source=str(d.get("source") or "youtube"), video_id=d.get("video_id"))
 
 
 class GuildPlayer:
@@ -80,6 +105,17 @@ class GuildPlayer:
         self._start_gen = 0
         self._next_gen = 0
 
+        # ---- DJ 도구 ----
+        self.sponsorblock: bool = bool(self.store.setting(guild.id, "sponsorblock", self.cfg.sponsorblock))
+        self._dj_task: asyncio.Task | None = None
+        self._ana: tuple[Track, tuple, deck.TrackAnalysis] | None = None
+        self._ana_busy = False
+        self._ana_last = 0.0
+        self._bpm_manual: tuple[Track, float, float] | None = None  # (곡, 탭한 BPM, 그때 템포)
+        self._sb_tried: set[str] = set()
+        self._sb_done: set[tuple[int, float]] = set()
+        self.rec_file: Path | None = None
+
     # ------------------------------------------------------------------ 상태
     @property
     def volume(self) -> int:
@@ -105,6 +141,8 @@ class GuildPlayer:
         self.vc = await channel.connect(self_deaf=True, timeout=20)
         if self._ticker is None or self._ticker.done():
             self._ticker = asyncio.create_task(self._tick_loop())
+        if self._dj_task is None or self._dj_task.done():
+            self._dj_task = asyncio.create_task(self._dj_loop())
 
     def _ensure_playing(self) -> None:
         vc = self.vc
@@ -119,9 +157,12 @@ class GuildPlayer:
         self._start_gen += 1
         self.queue.clear()
         self.current = None
+        self.stop_recording()
         self.mixer.close_all()
         if self._ticker:
             self._ticker.cancel()
+        if self._dj_task:
+            self._dj_task.cancel()
         self._cancel_idle()
         if self.vc:
             try:
@@ -243,9 +284,10 @@ class GuildPlayer:
         except Exception as e:
             log.info("다음 곡 준비 실패: %s", e)
             return
+        await self._sb_segments(t)
         if gen != self._next_gen or cur is not self.current:
             return
-        self.mixer.set_next(self._make_stream(t))
+        self.mixer.set_next(self._make_stream(t, self._sb_start(t)))
 
     def _make_stream(self, track: Track, seek: float = 0.0) -> PCMStream:
         return PCMStream(
@@ -272,6 +314,14 @@ class GuildPlayer:
             return False
         if gen != self._start_gen:
             return True  # 그 사이 다른 곡이 시작됨
+        if seek == 0 and self.sponsorblock:
+            try:
+                await asyncio.wait_for(self._sb_segments(track), 2.0)
+            except asyncio.TimeoutError:
+                pass
+            if gen != self._start_gen:
+                return True
+            seek = self._sb_start(track)
         self.loading = False
         self.mixer.swap(self._make_stream(track, seek), fade, align)
         self._ensure_playing()
@@ -373,6 +423,7 @@ class GuildPlayer:
             raise ValueError("라이브 방송은 탐색할 수 없어요.")
         if cur.duration:
             sec = min(sec, max(0.0, cur.duration - 1))
+        self.mixer.looper.cancel()
         self._start_gen += 1
         self._invalidate_next()
         await self.resolver.ensure_stream(cur)
@@ -441,6 +492,278 @@ class GuildPlayer:
                     m.swap(self._make_stream(cur, m.current.position), 0.25 if not live else 0.1, align=not live)
         self._invalidate_next()
         await self.refresh_panel(force=panel)
+
+    # ------------------------------------------------------------------ DJ 도구
+    def _fx_sig(self) -> tuple:
+        e = self.effects
+        return (round(e.tempo(), 4), e.pitch, tuple(k for k in e.active if k in ("nightcore", "vaporwave", "daycore")))
+
+    def dj_bpm(self) -> tuple[float | None, str | None]:
+        """지금 들리는 BPM (속도 이펙트 반영)과 출처 (tap | auto)."""
+        cur, tempo = self.current, self.effects.tempo()
+        m = self._bpm_manual
+        if m and m[0] is cur and cur is not None:
+            return round(m[1] * tempo / m[2], 1), "tap"
+        a = self._ana
+        if a and a[0] is cur and a[2].bpm:
+            return round(a[2].bpm * tempo / a[1][0], 1), "auto"
+        return None, None
+
+    def dj_key(self) -> tuple[str | None, str | None]:
+        a = self._ana
+        if a and a[0] is self.current and a[1] == self._fx_sig():
+            return a[2].key, a[2].camelot
+        return None, None
+
+    def set_bpm(self, bpm: float | None) -> float | None:
+        if self.current is None:
+            raise ValueError("재생 중인 곡이 없어요.")
+        if bpm is None:
+            self._bpm_manual = None
+            return None
+        bpm = max(40.0, min(250.0, float(bpm)))
+        self._bpm_manual = (self.current, bpm, self.effects.tempo())
+        return bpm
+
+    def scale_bpm(self, factor: float) -> float | None:
+        bpm, _ = self.dj_bpm()
+        if bpm is None:
+            raise ValueError("아직 BPM을 몰라요. TAP을 박자에 맞춰 눌러 주세요.")
+        return self.set_bpm(bpm * factor)
+
+    def loop_on(self, beats: float, slip: bool = False) -> None:
+        if beats not in deck.LOOP_BEATS:
+            raise ValueError("루프 길이가 이상해요.")
+        self.mixer.loop_on(beats, self.dj_bpm()[0], slip)
+        self._ensure_playing()
+
+    def loop_off(self) -> None:
+        self.mixer.loop_off()
+
+    async def transition(self, kind: str) -> None:
+        if kind not in TRANSITIONS:
+            raise ValueError("그런 전환 효과는 없어요.")
+        if self.current is None or self.mixer.current is None:
+            raise ValueError("재생 중인 곡이 없어요.")
+        if self.vc and self.vc.is_paused():
+            self.vc.resume()
+        self.mixer.transition(kind, self.dj_bpm()[0])
+        self._ensure_playing()
+        await self.play_next(skip=True, fade=0.0)
+
+    # ---- 핫큐 ----
+    def _cue_store(self) -> dict:
+        return self.store.setting(self.guild.id, "cues", {}) or {}
+
+    def cues(self) -> list[float | None]:
+        if self.current is None:
+            return [None] * 4
+        c = self._cue_store().get(track_key(self.current))
+        return list(c) + [None] * (4 - len(c)) if c else [None] * 4
+
+    def _save_cues(self, cues: list[float | None]) -> None:
+        all_c = dict(self._cue_store())
+        k = track_key(self.current)
+        all_c.pop(k, None)
+        if any(x is not None for x in cues):
+            all_c[k] = cues
+        while len(all_c) > 300:
+            all_c.pop(next(iter(all_c)))
+        self.store.set_setting(self.guild.id, "cues", all_c)
+
+    async def cue(self, i: int) -> str:
+        if not 0 <= i < 4:
+            raise ValueError("핫큐는 1~4번이에요.")
+        if self.current is None:
+            raise ValueError("재생 중인 곡이 없어요.")
+        if self.current.is_live:
+            raise ValueError("라이브 방송엔 핫큐를 쓸 수 없어요.")
+        cues = self.cues()
+        if cues[i] is None:
+            cues[i] = round(self.position(), 2)
+            self._save_cues(cues)
+            return "set"
+        await self.seek(cues[i])
+        return "jump"
+
+    def cue_clear(self, i: int) -> None:
+        if self.current is None or not 0 <= i < 4:
+            return
+        cues = self.cues()
+        cues[i] = None
+        self._save_cues(cues)
+
+    # ---- 녹음 ----
+    @property
+    def rec_dir(self) -> Path:
+        d = self.cfg.data_dir / "recordings"
+        d.mkdir(exist_ok=True)
+        return d
+
+    def start_recording(self) -> Path:
+        name = re.sub(r"[^\w-]+", "_", self.guild.name)[:24].strip("_") or "mix"
+        path = self.rec_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.mp3"
+        self.mixer.start_recording(self.cfg.ffmpeg, path)
+        self.rec_file = path
+        self._ensure_playing()
+        return path
+
+    def stop_recording(self) -> tuple[Path, float] | None:
+        r = self.mixer.stop_recording()
+        self.rec_file = None
+        return (r.path, r.seconds) if r else None
+
+    # ---- 재생목록 저장 ----
+    def save_playlist(self, name: str) -> int:
+        name = name.strip()[:40]
+        if not name:
+            raise ValueError("이름을 넣어 주세요.")
+        tracks = ([self.current] if self.current else []) + self.queue
+        if not tracks:
+            raise ValueError("저장할 곡이 없어요.")
+        if name not in self.store.playlists(self.guild.id) and len(self.store.playlists(self.guild.id)) >= 50:
+            raise ValueError("재생목록은 50개까지 저장할 수 있어요.")
+        self.store.save_playlist(self.guild.id, name, [track_to_dict(t) for t in tracks[:500]])
+        return len(tracks[:500])
+
+    async def load_playlist(self, name: str) -> int:
+        data = self.store.playlists(self.guild.id).get(name)
+        if not data:
+            raise ValueError("그런 재생목록이 없어요.")
+        await self.enqueue([track_from_dict(d) for d in data])
+        return len(data)
+
+    # ---- SponsorBlock: 노래가 아닌 구간 건너뛰기 ----
+    async def _sb_segments(self, t: Track) -> list[tuple[float, float]]:
+        vid = t.video_id
+        if not self.sponsorblock or not vid or t.is_live:
+            return []
+        cache: dict = self.manager.sb_cache
+        if vid in cache:
+            return cache[vid]
+        if vid in self._sb_tried:
+            return []
+        self._sb_tried.add(vid)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as s:
+                async with s.get(SB_URL, params={"videoID": vid, "categories": json.dumps(SB_CATS)}) as r:
+                    if r.status == 404:
+                        segs = []
+                    elif r.status == 200:
+                        data = await r.json(content_type=None)
+                        segs = sorted((float(x["segment"][0]), float(x["segment"][1])) for x in data
+                                      if x.get("actionType", "skip") == "skip")
+                    else:
+                        return []
+        except Exception as e:
+            log.info("SponsorBlock 조회 실패: %s", e)
+            return []
+        cache[vid] = segs
+        while len(cache) > 1000:
+            cache.pop(next(iter(cache)))
+        if segs:
+            log.info("SponsorBlock: %s 에서 건너뛸 구간 %d개", t.title[:40], len(segs))
+        return segs
+
+    def _sb_start(self, t: Track) -> float:
+        if not self.sponsorblock or not t.video_id:
+            return 0.0
+        segs = self.manager.sb_cache.get(t.video_id) or []
+        pos = 0.0
+        for a, b in segs:
+            if a <= pos + 1.0:
+                pos = max(pos, b)
+        if t.duration and pos >= t.duration - 3:
+            return 0.0
+        return pos
+
+    def set_sponsorblock(self, on: bool) -> None:
+        self.sponsorblock = on
+        self.store.set_setting(self.guild.id, "sponsorblock", on)
+
+    async def _sb_check(self) -> None:
+        cur, m = self.current, self.mixer
+        if (not self.sponsorblock or cur is None or not cur.video_id or self.loading or self.is_paused
+                or m.pending is not None or m.looper.active or m.current is None or m.current.track is not cur):
+            return
+        segs = self.manager.sb_cache.get(cur.video_id)
+        if segs is None:
+            if cur.video_id not in self._sb_tried:
+                asyncio.create_task(self._sb_segments(cur))
+            return
+        pos = self.position()
+        for a, b in segs:
+            if a <= pos < b - 1.0 and (id(cur), a) not in self._sb_done:
+                self._sb_done.add((id(cur), a))
+                log.info("⏭️ 노래가 아닌 구간 건너뜀 (%s → %s초)", round(pos), round(b))
+                if cur.duration and b >= cur.duration - 1:
+                    await self.skip()
+                else:
+                    await self.seek(b)
+                return
+
+    # ---- BPM / 키 분석 ----
+    async def _analyze(self) -> None:
+        cur, m = self.current, self.mixer
+        if (cur is None or self.loading or self.is_paused or m.current is None or m.current.track is not cur
+                or m.looper.active or m.cur_frames < 300 or m.outgoing):
+            return
+        sig = self._fx_sig()
+        a = self._ana
+        if a is None or a[0] is not cur or a[1] != sig:
+            na = deck.TrackAnalysis()
+            if a and a[0] is cur and a[2].bpm:  # 속도만 바뀌었으면 이전 값을 환산해 둠
+                na.bpm = round(a[2].bpm * sig[0] / a[1][0], 1)
+            a = self._ana = (cur, sig, na)
+        if a[2].windows >= 12:
+            return
+        with m.lock:
+            snap = m.hist.last(deck.SR * 8)
+        self._ana_busy = True
+        try:
+            await self.loop.run_in_executor(None, a[2].add, snap)
+        finally:
+            self._ana_busy = False
+
+    async def _dj_loop(self) -> None:
+        n = 0
+        try:
+            while True:
+                await asyncio.sleep(0.25)
+                n += 1
+                try:
+                    await self._sb_check()
+                    if n % 16 == 0 and not self._ana_busy:
+                        await self._analyze()
+                    r = self.mixer.recorder
+                    if r is not None and r.seconds > REC_MAX_SEC:
+                        self.stop_recording()
+                        await self.notify("⏺️ 녹음이 3시간을 넘어서 자동으로 멈췄어요.")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("DJ 루프 오류")
+        except asyncio.CancelledError:
+            pass
+
+    def dj_state(self) -> dict:
+        bpm, src = self.dj_bpm()
+        key, cam = self.dj_key()
+        m = self.mixer
+        lp = m.looper
+        r = m.recorder
+        a = self._ana
+        return {
+            "bpm": bpm, "bpm_src": src, "key": key, "camelot": cam,
+            "analyzing": bool(self.current and not bpm and not (a and a[0] is self.current and a[2].windows >= 3)),
+            "filter": m.bus.filter, "iso": m.bus.iso, "kill": m.bus.kill,
+            "loop": {"on": lp.active, "beats": lp.beats if lp.active else None, "slip": lp.slip},
+            "cues": self.cues(),
+            "rec": {"on": r is not None, "sec": round(r.seconds, 1) if r else 0,
+                    "file": self.rec_file.name if r and self.rec_file else None},
+            "sponsorblock": self.sponsorblock,
+            "playlists": [{"name": k, "count": len(v)} for k, v in sorted(self.store.playlists(self.guild.id).items())],
+        }
 
     # ------------------------------------------------------------------ 효과음
     def sfx_names(self) -> dict[str, str]:
@@ -567,6 +890,7 @@ class PlayerManager:
         self.resolver = Resolver(cfg)
         self.pads = pads or PadBank(cfg.ffmpeg, Path(cfg.sfx_dir) / "launchpad")
         self.players: dict[int, GuildPlayer] = {}
+        self.sb_cache: dict[str, list[tuple[float, float]]] = {}
 
     def get(self, guild: discord.Guild) -> GuildPlayer:
         p = self.players.get(guild.id)

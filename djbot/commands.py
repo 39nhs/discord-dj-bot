@@ -13,7 +13,7 @@ from .effects import (BUILTIN_SCENES, EQ_BANDS, EQ_LABELS, EQ_PRESETS, FX, GENRE
                       SCENE_LABELS, EffectState,
                       fmt_time, parse_time, test_chain_with_ffmpeg, validate_custom_chain)
 from .panel import check_control, queue_embed
-from .player import GuildPlayer, PlayerManager
+from .player import TRANSITIONS, GuildPlayer, PlayerManager
 from .sources import ResolveError, Track
 
 log = logging.getLogger(__name__)
@@ -524,6 +524,87 @@ class Music(commands.Cog):
         await p.apply_effects()
         await reply(it, "🛠️ 커스텀 필터를 껐어요.")
 
+    # ------------------------------------------------------------------ DJ 도구
+    @app_commands.command(name="bpm", description="지금 곡의 BPM / 키 보기, 또는 BPM 직접 지정")
+    @app_commands.describe(value="BPM을 직접 넣기 (비우면 보기, 0 = 자동 분석으로)")
+    async def bpm(self, it: discord.Interaction, value: app_commands.Range[float, 0, 250] | None = None) -> None:
+        p = await self.player_for(it)
+        if value is not None:
+            p.set_bpm(None if value == 0 else value)
+        b, src = p.dj_bpm()
+        k, cam = p.dj_key()
+        if not b and not k:
+            await reply(it, "🎼 아직 분석 중이에요 (곡이 8초쯤 나오면 보여요). `/bpm value:128` 처럼 직접 넣을 수도 있어요.",
+                        ephemeral=True)
+            return
+        parts = []
+        if b:
+            parts.append(f"**{b:g} BPM** ({'직접 지정' if src == 'tap' else '자동 분석'})")
+        if k:
+            parts.append(f"키 **{k}** (Camelot {cam})")
+        await reply(it, "🎼 " + " · ".join(parts) + "\n-# 자동 분석은 근삿값이에요. 반/두 배로 나오면 `/bpm value:` 로 고쳐 주세요.")
+
+    @app_commands.command(name="loop", description="지금 나오는 부분을 박자 단위로 반복 (끄기 = off)")
+    @app_commands.choices(beats=[app_commands.Choice(name=n, value=v) for n, v in [
+        ("끄기", "off"), ("1/4박", "0.25"), ("1/2박", "0.5"), ("1박", "1"), ("2박", "2"), ("4박 (1마디)", "4"),
+        ("8박 (2마디)", "8"), ("16박 (4마디)", "16")]])
+    async def loop_cmd(self, it: discord.Interaction, beats: app_commands.Choice[str]) -> None:
+        p = await self.player_for(it)
+        if beats.value == "off":
+            p.loop_off()
+            await reply(it, "🔁 루프 해제")
+            return
+        p.loop_on(float(beats.value))
+        b, _ = p.dj_bpm()
+        await reply(it, f"🔁 {beats.name} 루프!" + ("" if b else " (BPM을 몰라서 120 기준)"))
+
+    @app_commands.command(name="transition", description="DJ 전환 효과로 지금 곡을 끝내고 다음 곡으로")
+    @app_commands.choices(kind=[app_commands.Choice(name=v, value=k) for k, v in TRANSITIONS.items()])
+    async def transition(self, it: discord.Interaction, kind: app_commands.Choice[str]) -> None:
+        p = await self.player_for(it)
+        await it.response.defer()
+        await p.transition(kind.value)
+        await reply(it, f"{kind.name} → 다음 곡!")
+
+    playlist = app_commands.Group(name="playlist", description="재생목록(셋리스트) 저장/불러오기")
+
+    async def _pl_autocomplete(self, it: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        names = self.m.store.playlists(it.guild_id) if it.guild_id else {}
+        return [app_commands.Choice(name=f"{n} ({len(v)}곡)"[:100], value=n)
+                for n, v in names.items() if current.lower() in n.lower()][:25]
+
+    @playlist.command(name="save", description="지금 곡 + 대기열을 이름 붙여 저장")
+    async def playlist_save(self, it: discord.Interaction, name: str) -> None:
+        p = await self.player_for(it)
+        if not PRESET_NAME_RE.match(name.strip()):
+            raise UserError("이름은 1~32자 한글/영문/숫자/공백/-/_ 만 가능해요.")
+        n = p.save_playlist(name)
+        await reply(it, f"💾 재생목록 **{name.strip()}** 저장 ({n}곡)")
+
+    @playlist.command(name="load", description="저장한 재생목록을 대기열에 추가")
+    @app_commands.autocomplete(name=_pl_autocomplete)
+    async def playlist_load(self, it: discord.Interaction, name: str) -> None:
+        await it.response.defer()
+        p = await self.player_for(it, connect=True)
+        n = await p.load_playlist(name)
+        await reply(it, f"📂 **{name}** {n}곡 추가")
+
+    @playlist.command(name="list", description="저장한 재생목록 보기")
+    async def playlist_list(self, it: discord.Interaction) -> None:
+        names = self.m.store.playlists(it.guild_id)
+        if not names:
+            await reply(it, "저장한 재생목록이 없어요. `/playlist save` 로 만들어 보세요.", ephemeral=True)
+            return
+        await reply(it, "\n".join(f"📂 **{n}** — {len(v)}곡" for n, v in names.items())[:1900], ephemeral=True)
+
+    @playlist.command(name="delete", description="재생목록 삭제")
+    @app_commands.autocomplete(name=_pl_autocomplete)
+    async def playlist_delete(self, it: discord.Interaction, name: str) -> None:
+        await self.player_for(it)
+        if not self.m.store.delete_playlist(it.guild_id, name):
+            raise UserError("그런 재생목록이 없어요.")
+        await reply(it, f"🗑️ 재생목록 **{name}** 삭제")
+
     # ------------------------------------------------------------------ 도움말
     @app_commands.command(name="help", description="DJ 봇 사용법")
     async def help(self, it: discord.Interaction) -> None:
@@ -543,6 +624,9 @@ class Music(commands.Cog):
             "`/scene 장르` 장르별 프리셋 72개 · `/preset save/load` 내 조합 저장\n"
             "`/sfx play` 에어혼·사이렌·빌드업 등 효과음 겹치기 (sfx 폴더에 mp3 넣으면 추가)\n"
             "`/customfx set` FFmpeg 필터 직접 입력 (관리자)"))
+        e.add_field(name="💿 DJ 도구", inline=False, value=(
+            "`/bpm` BPM·키 자동 분석 · `/loop 4박` 박자 루프 · `/transition` 브레이크·스핀백·에코 아웃\n"
+            "`/playlist save/load` 셋리스트 저장 · 필터 노브·아이솔레이터·핫큐·롤·녹음은 웹 컨트롤러 **DJ 탭**"))
         e.add_field(name="🕹️ 패널", inline=False, value="`/panel` 버튼·메뉴로 전부 조작할 수 있는 DJ 패널")
         e.set_footer(text="이펙트는 곡을 끊지 않고 바로 바뀌어요.")
         await reply(it, embed=e, ephemeral=True)

@@ -40,7 +40,7 @@
       if (m.t === "hello") {
         catalog = m.catalog;
         if (!catalog.kits.some((k) => k.key === kit)) kit = catalog.kits[0]?.key;
-        buildEq(); renderPads(); warmKit();
+        buildEq(); buildDJ(); renderPads(); warmKit();
       }
       else if (m.t === "kits") { catalog.kits = m.kits; $("#kitBar").dataset.sig = ""; renderPads(); }
       else if (m.t === "state") onState(m);
@@ -95,6 +95,7 @@
       renderControls(p);
       renderQueue(p);
       renderVoice(st.voice, p);
+      renderDJ(p.dj, st.recordings || []);
     } else {
       posBase = null;
       renderNow(null, true);
@@ -291,7 +292,11 @@
   }
   function renderPads() {
     const grid = $("#padGrid");
-    const items = padItems();
+    const isDJ = tab === "dj";
+    grid.hidden = isDJ;
+    $("#djDeck").hidden = !isDJ;
+    $("#sizeSeg").style.display = isDJ ? "none" : "";
+    const items = isDJ ? [] : padItems();
     renderKitBar();
     const sig = tab + "|" + kit + "|" + genre + "|" + mode + "|" + items.map((x) => x.key + ":" + x.label).join("|");
     if (grid.dataset.sig !== sig) {
@@ -327,7 +332,9 @@
     $$("#modeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.mode === mode));
     $$("#sizeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.size === size));
     $("#modeSeg").style.visibility = tab === "fx" ? "visible" : "hidden";
-    $("#padHint").innerHTML = tab === "lp"
+    $("#padHint").innerHTML = isDJ
+      ? `키보드 <kbd>1</kbd>~<kbd>8</kbd> 루프 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> 핫큐 · <kbd>T</kbd> 탭 템포 · <kbd>Space</kbd> 재생/정지 · 필터·아이솔레이터는 FFmpeg 재시작 없이 바로 적용돼요`
+      : tab === "lp"
       ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · 노래 위에 바로 겹쳐 나와요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
   }
@@ -406,6 +413,7 @@
   window.addEventListener("keydown", (ev) => {
     if (typing(ev) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.code === "Space") { ev.preventDefault(); if (!ev.repeat) send("toggle_pause"); return; }
+    if (tab === "dj") { djKey(ev, true); return; }
     const i = keysFor().indexOf(ev.key.toLowerCase());
     if (i < 0) return;
     const b = $$("#padGrid .pad:not(.add)")[i];
@@ -417,6 +425,7 @@
     padDown(b);
   });
   window.addEventListener("keyup", (ev) => {
+    if (tab === "dj") djKey(ev, false);
     const b = keyHeld.get(ev.key.toLowerCase());
     if (!b) return;
     keyHeld.delete(ev.key.toLowerCase());
@@ -470,7 +479,7 @@
   });
 
   // 슬라이더: 끄는 동안 120ms마다 전송, 놓으면 마지막 값 전송
-  function bindSlider(el, fn) {
+  function bindSlider(el, fn, gap = 120) {
     let last = 0, timer = null;
     const fire = () => { last = performance.now(); timer = null; fn(+el.value); };
     el.addEventListener("pointerdown", () => dragging.add(el));
@@ -482,7 +491,7 @@
       if (el.id === "vol") $("#volVal").textContent = el.value + "%";
       if (el.id === "xf") $("#xfVal").textContent = +el.value ? el.value + "초" : "끔 (갭리스)";
       if (el.id === "sfxVol") $("#sfxVal").textContent = el.value + "%";
-      const wait = 120 - (performance.now() - last);
+      const wait = gap - (performance.now() - last);
       if (wait <= 0) fire(); else if (!timer) timer = setTimeout(fire, wait);
     });
     el.addEventListener("change", () => { clearTimeout(timer); fire(); setTimeout(() => dragging.delete(el), 400); });
@@ -656,6 +665,171 @@
       const n = hook();
       toast(n ? "MIDI 컨트롤러 연결됨! 패드를 쳐 보세요 🎹" : "연결된 MIDI 장치가 없어요. USB를 꽂으면 자동으로 잡혀요.", n ? "ok" : "error");
     } catch (e) { toast("MIDI 권한이 거부됐어요.", "error"); }
+  });
+
+  // ------------------------------------------------------------------ DJ 데크
+  let loopMode = store.get("loopMode", "loop");
+  const BEAT_LABEL = { 0.125: "1/8", 0.25: "1/4", 0.5: "1/2", 1: "1", 2: "2", 4: "4", 8: "8", 16: "16" };
+  const CUE_HUES = [0, 120, 210, 45];
+  function buildDJ() {
+    $("#loopBtns").innerHTML = (catalog.loop_beats || []).map((b, i) =>
+      `<button type="button" class="btn" data-beats="${b}" title="${BEAT_LABEL[b] || b}박 (${i + 1})">${BEAT_LABEL[b] || b}</button>`).join("");
+    $("#djTrans").innerHTML = (catalog.transitions || []).map((t) =>
+      `<button type="button" class="btn" data-trans="${esc(t.key)}">${esc(t.label)}</button>`).join("");
+    $("#djCues").innerHTML = [0, 1, 2, 3].map((i) =>
+      `<button type="button" class="btn" data-cue="${i}" style="--h:${CUE_HUES[i]}">${"QWER"[i]} · 핫큐 ${i + 1}<small>비어 있음</small></button>`).join("");
+    const iso = $("#djIso");
+    iso.innerHTML = ["LOW", "MID", "HIGH"].map((n, i) => `<div class="iso-row"><b>${n}</b>
+      <input type="range" min="0" max="1.5" step="0.01" value="1" data-iso="${i}" aria-label="${n}">
+      <output data-isov="${i}">100%</output><button type="button" class="btn kill" data-kill="${i}">KILL</button></div>`).join("");
+    $$("[data-iso]", iso).forEach((el) => {
+      bindSlider(el, (v) => send("dj_iso", { band: +el.dataset.iso, v }), 40);
+      el.addEventListener("input", () => { $(`[data-isov="${el.dataset.iso}"]`).textContent = Math.round(el.value * 100) + "%"; });
+      el.addEventListener("dblclick", () => { el.value = 1; paintRange(el); el.dispatchEvent(new Event("input")); el.dispatchEvent(new Event("change")); });
+      paintRange(el);
+    });
+    $$("#loopMode button").forEach((b) => b.classList.toggle("on", b.dataset.lmode === loopMode));
+  }
+  function renderDJ(dj, recs) {
+    if (!dj) return;
+    const bpmBox = $("#djBpm").parentElement;
+    $("#djBpm").textContent = dj.bpm ? (Math.round(dj.bpm * 10) / 10).toFixed(dj.bpm % 1 ? 1 : 0) : "--";
+    $("#djBpmSrc").textContent = dj.bpm_src === "tap" ? "탭으로 맞춤" : dj.bpm_src === "auto" ? "자동 분석" : dj.analyzing ? "분석 중…" : "";
+    bpmBox.classList.toggle("wait", !dj.bpm && !!dj.analyzing);
+    $("#djKey").textContent = dj.key || "--";
+    $("#djCamelot").textContent = dj.camelot ? `Camelot ${dj.camelot}` : dj.analyzing ? "분석 중…" : "";
+    $("#djKey").parentElement.classList.toggle("wait", !dj.key && !!dj.analyzing);
+    setRange($("#djFilter"), dj.filter);
+    $$("[data-iso]").forEach((el, i) => { setRange(el, dj.iso[i]); if (!dragging.has(el)) $(`[data-isov="${i}"]`).textContent = Math.round(dj.iso[i] * 100) + "%"; });
+    $$("[data-kill]").forEach((b, i) => b.classList.toggle("on", !!dj.kill[i]));
+    $$("#loopBtns [data-beats]").forEach((b) => b.classList.toggle("on", dj.loop.on && +b.dataset.beats === dj.loop.beats));
+    $("#loopHint").innerHTML = dj.loop.on ? `<span class="loop-on-badge">● ${dj.loop.slip ? "롤" : "루프"} ${BEAT_LABEL[dj.loop.beats] || dj.loop.beats}박</span>${dj.bpm ? "" : " · BPM을 몰라서 120 기준"}`
+      : "박자 단위로 반복 · 다시 누르면 해제";
+    $$("#djCues [data-cue]").forEach((b, i) => {
+      const v = dj.cues[i];
+      b.classList.toggle("set", v != null);
+      b.querySelector("small").textContent = v != null ? fmt(v) : "비어 있음";
+    });
+    const rb = $("#recBtn");
+    rb.classList.toggle("on", dj.rec.on);
+    rb.textContent = dj.rec.on ? "⏹ 녹음 멈추기" : "⏺ 녹음";
+    $("#recTime").textContent = dj.rec.on ? `REC ${fmt(dj.rec.sec)}` : "";
+    const sig = recs.map((r) => r.name + r.mb).join("|");
+    const ul = $("#recList");
+    if (ul.dataset.sig !== sig) {
+      ul.dataset.sig = sig;
+      ul.innerHTML = recs.map((r) => `<li><span title="${esc(r.name)}">${esc(r.name)}</span><small>${r.mb}MB</small>
+        <a class="btn small" href="/rec/${encodeURIComponent(r.name)}" download>받기</a>
+        <button type="button" class="mini" data-recdel="${esc(r.name)}" title="삭제">✕</button></li>`).join("");
+    }
+    $("#sbToggle").checked = !!dj.sponsorblock;
+    renderPlaylists(dj.playlists || []);
+  }
+  $("#djFilter").addEventListener("dblclick", () => { const el = $("#djFilter"); el.value = 0; paintRange(el); send("dj_filter", { v: 0 }); });
+  bindSlider($("#djFilter"), (v) => send("dj_filter", { v: Math.abs(v) < 0.03 ? 0 : v }), 40);
+  $("#djIso").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-kill]"); if (!b) return;
+    const on = !b.classList.contains("on"); b.classList.toggle("on", on);
+    send("dj_kill", { band: +b.dataset.kill, on });
+  });
+  $$("#loopMode button").forEach((b) => b.addEventListener("click", () => {
+    loopMode = b.dataset.lmode; store.set("loopMode", loopMode);
+    $$("#loopMode button").forEach((x) => x.classList.toggle("on", x === b));
+    toast(loopMode === "roll" ? "롤: 누르고 있는 동안만 반복, 떼면 곡이 흘러간 자리로 돌아와요" : "루프: 누르면 반복, 다시 누르면 해제");
+  }));
+  function loopDown(b) {
+    const beats = +b.dataset.beats;
+    if (loopMode === "roll") { b.classList.add("on"); send("dj_loop", { beats, slip: true }); return; }
+    const lp = S?.player?.dj?.loop;
+    if (lp?.on && lp.beats === beats) { b.classList.remove("on"); send("dj_loop_off"); }
+    else { $$("#loopBtns button").forEach((x) => x.classList.toggle("on", x === b)); send("dj_loop", { beats, slip: false }); }
+  }
+  function loopUp(b) { if (loopMode === "roll" && b._down) { b.classList.remove("on"); send("dj_loop_off"); } b._down = false; }
+  (() => {
+    const box = $("#loopBtns");
+    box.addEventListener("pointerdown", (ev) => { const b = ev.target.closest("[data-beats]"); if (!b) return; ev.preventDefault();
+      try { b.setPointerCapture(ev.pointerId); } catch {} b._down = true; loopDown(b); });
+    const up = (ev) => { const b = ev.target.closest("[data-beats]"); if (b) loopUp(b); };
+    box.addEventListener("pointerup", up); box.addEventListener("pointercancel", up); box.addEventListener("lostpointercapture", up);
+  })();
+  (() => {
+    const box = $("#djCues");
+    let timer = null;
+    box.addEventListener("pointerdown", (ev) => {
+      const b = ev.target.closest("[data-cue]"); if (!b || ev.button === 2) return;
+      timer = setTimeout(() => { timer = null; b._long = true; send("dj_cue_clear", { i: +b.dataset.cue }); }, 650);
+    });
+    box.addEventListener("pointerup", (ev) => {
+      const b = ev.target.closest("[data-cue]"); if (!b) return;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (b._long) { b._long = false; return; }
+      if (ev.button === 0) { flash(b); send("dj_cue", { i: +b.dataset.cue }); }
+    });
+    box.addEventListener("pointercancel", () => { clearTimeout(timer); timer = null; });
+    box.addEventListener("contextmenu", (ev) => { const b = ev.target.closest("[data-cue]"); if (!b) return; ev.preventDefault(); send("dj_cue_clear", { i: +b.dataset.cue }); });
+  })();
+  $("#djTrans").addEventListener("click", (ev) => { const b = ev.target.closest("[data-trans]"); if (b) { flash(b); send("dj_transition", { kind: b.dataset.trans }); } });
+  // 탭 템포
+  let taps = [];
+  function tap() {
+    const now = performance.now();
+    const b = $("#tapBtn"); b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 80);
+    if (taps.length && now - taps[taps.length - 1] > 2000) taps = [];
+    taps.push(now); if (taps.length > 12) taps.shift();
+    if (taps.length >= 4) {
+      const iv = (taps[taps.length - 1] - taps[0]) / (taps.length - 1);
+      const bpm = Math.round((60000 / iv) * 10) / 10;
+      $("#djBpm").textContent = bpm.toFixed(1); $("#djBpmSrc").textContent = "탭으로 맞춤";
+      send("dj_bpm", { bpm });
+    } else $("#djBpmSrc").textContent = `${4 - taps.length}번 더…`;
+  }
+  $("#tapBtn").addEventListener("pointerdown", (ev) => { ev.preventDefault(); tap(); });
+  $$("[data-bpmscale]").forEach((b) => b.addEventListener("click", () => send("dj_bpm_scale", { f: +b.dataset.bpmscale })));
+  $("#bpmAuto").addEventListener("click", () => { taps = []; send("dj_bpm", { bpm: null }); });
+  $("#recBtn").addEventListener("click", () => send(S?.player?.dj?.rec?.on ? "rec_stop" : "rec_start"));
+  $("#recList").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-recdel]"); if (!b) return;
+    if (confirm(`녹음 파일 ‘${b.dataset.recdel}’을(를) 지울까요? 되돌릴 수 없어요.`)) send("rec_delete", { name: b.dataset.recdel });
+  });
+  $("#sbToggle").addEventListener("change", (ev) => send("sponsorblock", { on: ev.target.checked }));
+  // 키보드: 1~8 루프, QWER 핫큐, T 탭
+  const djHeld = new Set();
+  function djKey(ev, down) {
+    const k = ev.key.toLowerCase();
+    let b = null;
+    if (/^[1-8]$/.test(k)) b = $$("#loopBtns [data-beats]")[+k - 1];
+    const ci = "qwer".indexOf(k);
+    if (!b && ci < 0 && k !== "t") return;
+    ev.preventDefault();
+    if (down) {
+      if (ev.repeat || djHeld.has(k)) return;
+      djHeld.add(k);
+      if (k === "t") tap();
+      else if (b) { b._down = true; loopDown(b); }
+      else { const c = $$("#djCues [data-cue]")[ci]; flash(c); send(ev.shiftKey ? "dj_cue_clear" : "dj_cue", { i: ci }); }
+    } else {
+      djHeld.delete(k);
+      if (b) loopUp(b);
+    }
+  }
+  // 재생목록
+  function renderPlaylists(pls) {
+    const ul = $("#plList");
+    const sig = pls.map((x) => x.name + x.count).join("|");
+    if (ul.dataset.sig === sig) return;
+    ul.dataset.sig = sig;
+    ul.innerHTML = pls.length ? pls.map((x) => `<li><span>📂 ${esc(x.name)}</span><small>${x.count}곡</small>
+      <button type="button" class="btn small accent" data-plload="${esc(x.name)}">불러오기</button>
+      <button type="button" class="mini" data-pldel="${esc(x.name)}" title="삭제">✕</button></li>`).join("")
+      : `<li><small>저장한 재생목록이 없어요.</small></li>`;
+  }
+  $("#plBtn").addEventListener("click", () => { $("#plName").value = ""; $("#plDlg").showModal(); });
+  $("#plSave").addEventListener("click", () => { const n = $("#plName").value.trim(); if (n) { send("pl_save", { name: n }); $("#plName").value = ""; } });
+  $("#plList").addEventListener("click", (ev) => {
+    const l = ev.target.closest("[data-plload]");
+    if (l) { send("pl_load", { name: l.dataset.plload }); $("#plDlg").close(); return; }
+    const d = ev.target.closest("[data-pldel]");
+    if (d && confirm(`재생목록 ‘${d.dataset.pldel}’을(를) 지울까요?`)) send("pl_delete", { name: d.dataset.pldel });
   });
 
   // ------------------------------------------------------------------ 테마

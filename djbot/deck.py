@@ -1,0 +1,449 @@
+"""실시간 DJ 도구 (FFmpeg 재시작 없이 믹서 안에서 바로 처리).
+
+History  : 최근 16초 음악 기록 (루프 / 전환 효과 / BPM·키 분석 재료)
+BusFX    : DJ 필터 노브(LPF↔HPF) + 3밴드 아이솔레이터(킬) — FFT 오버랩-애드, 지연 20ms
+Looper   : 비트 루프(트랙 멈춤) / 루프 롤(트랙은 뒤에서 계속 흐름)
+render_* : 브레이크(턴테이블 정지) / 스핀백 / 에코 아웃 전환 소리 만들기
+Recorder : 나가는 소리를 그대로 MP3로 녹음
+analyze  : BPM / 키(Camelot) 추정
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+import queue
+import subprocess
+import threading
+from pathlib import Path
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+SR = 48000
+FS = 960                      # 프레임당 샘플 (20ms)
+FN = FS * 2                   # 인터리브드 스테레오 float 개수
+
+# 프레임 하나 길이의 등파워 크로스페이드 곡선 (인터리브드)
+_t = (np.arange(FS, dtype=np.float32) + 0.5) / FS
+FADE_IN = np.repeat(np.sin(_t * np.pi / 2), 2).astype(np.float32)
+FADE_OUT = np.repeat(np.cos(_t * np.pi / 2), 2).astype(np.float32)
+
+
+# ====================================================================== 기록 버퍼
+class History:
+    def __init__(self, sec: float = 16.0) -> None:
+        self.n = int(sec / 0.02)
+        self.buf = np.zeros((self.n, FN), dtype=np.float32)
+        self.i = 0
+        self.filled = 0
+
+    def push(self, frame: np.ndarray) -> None:
+        self.buf[self.i] = frame
+        self.i = (self.i + 1) % self.n
+        self.filled = min(self.n, self.filled + 1)
+
+    def last(self, samples: int) -> np.ndarray:
+        """최근 samples 개 (samples, 2). 기록이 모자라면 있는 만큼."""
+        frames = min(self.filled, -(-samples // FS))
+        if frames <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+        idx = (self.i - frames + np.arange(frames)) % self.n
+        a = self.buf[idx].reshape(-1, 2)
+        return a[-samples:].copy()
+
+    def clear(self) -> None:
+        self.filled = 0
+
+
+# ====================================================================== 필터 + 아이솔레이터
+class BusFX:
+    N = FS * 2
+
+    def __init__(self) -> None:
+        self.win = np.sqrt(0.5 - 0.5 * np.cos(2 * np.pi * np.arange(self.N) / self.N)).astype(np.float32)
+        self.hann_tail = (self.win[FS:] ** 2).astype(np.float32)
+        self.f = np.fft.rfftfreq(self.N, 1 / SR).astype(np.float32)
+        lf = np.maximum(self.f, 1.0)
+        self._low = 1 / (1 + (lf / 220.0) ** 4)
+        self._high = (lf / 2800.0) ** 4 / (1 + (lf / 2800.0) ** 4)
+        self._mid = np.clip(1 - self._low - self._high, 0, 1)
+        self.filter = 0.0                     # -1(로우패스) ~ 0 ~ +1(하이패스)
+        self.iso = [1.0, 1.0, 1.0]            # 저/중/고 (0~1.5)
+        self.kill = [False, False, False]
+        self._gain: np.ndarray | None = None
+        self._dirty = True
+        self.reset()
+
+    def reset(self) -> None:
+        self.prev = np.zeros((FS, 2), dtype=np.float32)
+        self.tail = np.zeros((FS, 2), dtype=np.float32)
+
+    def set(self, *, filter: float | None = None, iso: list[float] | None = None,
+            kill: list[bool] | None = None) -> None:
+        if filter is not None:
+            self.filter = float(max(-1.0, min(1.0, filter)))
+        if iso is not None:
+            self.iso = [float(max(0.0, min(1.5, x))) for x in iso]
+        if kill is not None:
+            self.kill = [bool(x) for x in kill]
+        self._dirty = True
+
+    @property
+    def flat(self) -> bool:
+        return abs(self.filter) < 0.02 and not any(self.kill) and all(abs(x - 1) < 1e-3 for x in self.iso)
+
+    def _build(self) -> None:
+        self._dirty = False
+        if self.flat:
+            self._gain = None
+            return
+        g = [0.0 if k else v for v, k in zip(self.iso, self.kill)]
+        gain = g[0] * self._low + g[1] * self._mid + g[2] * self._high
+        x = self.filter
+        f = np.maximum(self.f, 1.0)
+        if x <= -0.02:     # 로우패스: 20kHz → 60Hz
+            fc = 20000 * (60 / 20000) ** (-x)
+            r = f / fc
+            gain = gain / np.sqrt(1 + r ** 6) * (1 + 0.7 * np.exp(-(np.log(r) / 0.25) ** 2))
+        elif x >= 0.02:    # 하이패스: 30Hz → 10kHz
+            fc = 30 * (10000 / 30) ** x
+            r = fc / f
+            gain = gain / np.sqrt(1 + r ** 6) * (1 + 0.7 * np.exp(-(np.log(r) / 0.25) ** 2))
+            gain[0] = 0.0
+        self._gain = gain.astype(np.float32)[:, None]
+
+    def process(self, frame: np.ndarray) -> np.ndarray:
+        """인터리브드 프레임 → 처리된 프레임 (한 프레임 늦게 나옴)."""
+        if self._dirty:
+            self._build()
+        cur = frame.reshape(FS, 2)
+        if self._gain is None:
+            out = self.prev
+            self.tail = cur * self.hann_tail[:, None]
+        else:
+            buf = np.concatenate([self.prev, cur]) * self.win[:, None]
+            spec = np.fft.rfft(buf, axis=0) * self._gain
+            y = np.fft.irfft(spec, n=self.N, axis=0).astype(np.float32) * self.win[:, None]
+            out = self.tail + y[:FS]
+            self.tail = y[FS:]
+        self.prev = cur.copy()
+        return out.reshape(-1)
+
+
+# ====================================================================== 루프
+LOOP_BEATS = [0.125, 0.25, 0.5, 1, 2, 4, 8, 16]
+
+
+class Looper:
+    XF = 240  # 루프 이음새 크로스페이드 (5ms)
+
+    def __init__(self) -> None:
+        self.active = False
+        self.slip = False         # True = 롤 (손 떼면 원래 흐름 위치로)
+        self.beats = 0.0
+        self.snap: np.ndarray | None = None
+        self.buf: np.ndarray | None = None
+        self.idx = 0
+        self.xf_in = 0
+        self.release_frame: np.ndarray | None = None
+
+    def _build(self, length: int) -> None:
+        snap = self.snap
+        length = max(FS // 4, min(length, len(snap)))
+        seg = snap[-length:].copy()
+        xf = min(self.XF, length // 4)
+        pre = snap[-length - xf:-length] if len(snap) >= length + xf else None
+        ramp = np.linspace(0, 1, xf, dtype=np.float32)[:, None]
+        if pre is not None and len(pre) == xf:
+            seg[-xf:] = seg[-xf:] * (1 - ramp) + pre * ramp
+        else:
+            seg[:xf] *= ramp
+            seg[-xf:] *= 1 - ramp
+        self.buf = seg.reshape(-1)
+        self.idx %= len(self.buf)
+
+    def engage(self, snap: np.ndarray, length: int, beats: float, slip: bool) -> None:
+        if self.active:
+            self.beats, self.slip = beats, slip
+            self._build(length)
+            return
+        self.snap = snap
+        self.idx = 0
+        self.beats, self.slip = beats, slip
+        self._build(length)
+        self.active = True
+        self.xf_in = 1
+        self.release_frame = None
+
+    def frame(self) -> np.ndarray:
+        b = self.buf
+        n = len(b)
+        if self.idx + FN <= n:
+            out = b[self.idx:self.idx + FN].copy()
+        else:
+            out = np.take(b, np.arange(self.idx, self.idx + FN) % n)
+        self.idx = (self.idx + FN) % n
+        return out
+
+    def release(self) -> None:
+        if not self.active:
+            return
+        self.release_frame = self.frame()
+        self.active = False
+        self.snap = self.buf = None
+
+    def cancel(self) -> None:
+        self.active = False
+        self.snap = self.buf = None
+        self.release_frame = None
+
+
+def beat_samples(beats: float, bpm: float | None) -> int:
+    return int(round(beats * 60.0 / (bpm or 120.0) * SR))
+
+
+# ====================================================================== 전환 효과
+def _interp(src: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    if len(src) < 2:
+        return np.zeros((len(pos), 2), dtype=np.float32)
+    pos = np.clip(pos, 0, len(src) - 1.001)
+    i = pos.astype(np.int64)
+    fr = (pos - i)[:, None].astype(np.float32)
+    return src[i] * (1 - fr) + src[i + 1] * fr
+
+
+def render_brake(fwd: np.ndarray, sec: float = 1.6) -> np.ndarray:
+    """턴테이블 전원을 끈 것처럼 점점 느려지며 멈춤. fwd = 지금부터 이어질 소리."""
+    n = int(sec * SR)
+    t = np.arange(n, dtype=np.float64) / n
+    pos = (n / 3.0) * (1 - (1 - t) ** 3)
+    out = _interp(fwd, pos)
+    env = np.clip((1 - t) / 0.3, 0, 1)[:, None]
+    return (out * env).astype(np.float32)
+
+
+def render_spinback(past: np.ndarray, sec: float = 1.2, peak: float = 4.0) -> np.ndarray:
+    """판을 손으로 거꾸로 확 돌리는 소리. past = 최근 소리."""
+    n = int(sec * SR)
+    t = np.arange(n, dtype=np.float64) / n
+    rate = peak * np.minimum(1.0, t / 0.05) * (1 - t) ** 1.3
+    pos = np.cumsum(rate)
+    out = _interp(past[::-1], pos)
+    env = np.clip((1 - t) / 0.6, 0, 1) ** 1.5
+    return (out * env[:, None]).astype(np.float32)
+
+
+def render_echo(fwd: np.ndarray, beat: int, repeats: int = 8, fb: float = 0.55) -> np.ndarray:
+    """마지막 한 박자를 메아리로 남기며 빠짐."""
+    beat = max(FS, beat)
+    seg = np.zeros((beat, 2), dtype=np.float32)
+    seg[: min(beat, len(fwd))] = fwd[:beat]
+    e = min(240, beat // 8)
+    ramp = np.linspace(0, 1, e, dtype=np.float32)[:, None]
+    out = np.zeros((beat * (repeats + 1), 2), dtype=np.float32)
+    dry = seg.copy()
+    dry[-e:] *= 1 - ramp
+    out[:beat] += dry
+    for k in range(1, repeats + 1):
+        m = 1 + 4 * k  # 갈수록 먹먹하게
+        kern = np.ones(m, dtype=np.float32) / m
+        wet = np.stack([np.convolve(seg[:, c], kern, mode="same") for c in range(2)], axis=1)
+        wet[:e] *= ramp
+        wet[-e:] *= 1 - ramp
+        out[k * beat:(k + 1) * beat] += wet * (fb ** k)
+    return out
+
+
+class Tail:
+    """믹서 음악 버스에 얹히는 일회성 소리."""
+
+    __slots__ = ("data", "pos")
+
+    def __init__(self, data: np.ndarray) -> None:
+        self.data = data.reshape(-1).astype(np.float32)
+        self.pos = 0
+
+    def frame(self) -> np.ndarray | None:
+        if self.pos >= len(self.data):
+            return None
+        f = self.data[self.pos:self.pos + FN]
+        self.pos += FN
+        if len(f) < FN:
+            f = np.concatenate([f, np.zeros(FN - len(f), dtype=np.float32)])
+        return f
+
+    @property
+    def remaining_frames(self) -> int:
+        return max(0, (len(self.data) - self.pos) // FN)
+
+
+# ====================================================================== 녹음
+class Recorder:
+    def __init__(self, ffmpeg: str, path: Path) -> None:
+        self.path = path
+        self.frames = 0
+        self.dropped = 0
+        self._q: queue.Queue[bytes | None] = queue.Queue(maxsize=1500)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self.proc = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "s16le", "-ar", str(SR), "-ac", "2",
+             "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", "192k", "-y", str(path)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags,
+        )
+        self._th = threading.Thread(target=self._writer, name="recorder", daemon=True)
+        self._th.start()
+
+    @property
+    def seconds(self) -> float:
+        return self.frames * 0.02
+
+    def write(self, pcm: bytes) -> None:
+        try:
+            self._q.put_nowait(pcm)
+            self.frames += 1
+        except queue.Full:
+            self.dropped += 1
+
+    def _writer(self) -> None:
+        w = self.proc.stdin
+        try:
+            while True:
+                b = self._q.get()
+                if b is None:
+                    break
+                w.write(b)
+        except Exception:
+            pass
+        finally:
+            try:
+                w.close()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._q.put(None)
+        self._th.join(timeout=5)
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+# ====================================================================== BPM / 키 분석
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_MAJ = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_MIN = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+ONSET_FPS = 200.0
+_DS = 4                       # 48k → 12k
+_SR2 = SR // _DS
+
+
+def _mono_ds(x: np.ndarray) -> np.ndarray:
+    m = x.mean(axis=1)
+    m = m[: len(m) // _DS * _DS].reshape(-1, _DS).mean(axis=1)
+    return m.astype(np.float32)
+
+
+def onset_acf(x: np.ndarray) -> np.ndarray | None:
+    """스테레오 PCM(float) → 온셋 자기상관 (지연 0..2.5초, 200fps)."""
+    m = _mono_ds(x)
+    hop, n = _SR2 // int(ONSET_FPS), 512
+    if len(m) < n + hop * 400:
+        return None
+    frames = np.lib.stride_tricks.sliding_window_view(m, n)[::hop] * np.hanning(n).astype(np.float32)
+    S = np.log1p(np.abs(np.fft.rfft(frames, axis=1)) * 0.05)
+    flux = np.maximum(np.diff(S, axis=0), 0).sum(axis=1)
+    k = 20
+    flux = flux - np.convolve(flux, np.ones(k) / k, mode="same")
+    flux = np.maximum(flux, 0)
+    flux -= flux.mean()
+    if not np.any(flux):
+        return None
+    L = len(flux)
+    f = np.fft.rfft(flux, n=2 * L)
+    ac = np.fft.irfft(f * np.conj(f))[: int(2.5 * ONSET_FPS)]
+    return ac / (ac[0] + 1e-9)
+
+
+def bpm_from_acf(ac: np.ndarray) -> tuple[float | None, float]:
+    lags = np.arange(len(ac), dtype=np.float64)
+    lo, hi = int(ONSET_FPS * 60 / 200), int(ONSET_FPS * 60 / 60)
+    seg = ac[lo:hi]
+    bpms = ONSET_FPS * 60 / np.maximum(lags[lo:hi], 1)
+    prior = np.exp(-0.5 * (np.log2(bpms / 120.0) / 0.8) ** 2)
+    score = np.maximum(seg, 0) * prior
+    if not np.any(score > 0):
+        return None, 0.0
+    i = int(np.argmax(score)) + lo
+    if 1 <= i < len(ac) - 1:  # 포물선 보간
+        a, b, c = ac[i - 1], ac[i], ac[i + 1]
+        d = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0.0
+        lag = i + float(np.clip(d, -0.5, 0.5))
+    else:
+        lag = float(i)
+    bpm = ONSET_FPS * 60 / lag
+    while bpm < 75:
+        bpm *= 2
+    while bpm > 185:
+        bpm /= 2
+    conf = float(ac[i] / (np.mean(np.abs(ac[lo:hi])) + 1e-9))
+    return bpm, conf
+
+
+def chroma(x: np.ndarray) -> np.ndarray | None:
+    m = _mono_ds(x)
+    n, hop = 4096, 2048
+    if len(m) < n * 2:
+        return None
+    frames = np.lib.stride_tricks.sliding_window_view(m, n)[::hop] * np.hanning(n).astype(np.float32)
+    mag = np.abs(np.fft.rfft(frames, axis=1)).mean(axis=0)
+    f = np.fft.rfftfreq(n, 1 / _SR2)
+    sel = (f >= 65) & (f <= 2100)
+    pc = (np.round(12 * np.log2(f[sel] / 440.0) + 69).astype(int)) % 12
+    return np.bincount(pc, weights=np.sqrt(mag[sel]), minlength=12)
+
+
+def key_from_chroma(c: np.ndarray) -> tuple[str, str] | None:
+    if c is None or not np.any(c):
+        return None
+    c = (c - c.mean()) / (c.std() + 1e-9)
+    best = (-9.0, 0, True)
+    for k in range(12):
+        for major, prof in ((True, _MAJ), (False, _MIN)):
+            p = np.roll(prof, k)
+            r = float(np.corrcoef(c, p)[0, 1])
+            if r > best[0]:
+                best = (r, k, major)
+    _, k, major = best
+    num = (7 * k + (8 if major else 5)) % 12 or 12
+    name = NOTE_NAMES[k] + ("" if major else "m")
+    return name, f"{num}{'B' if major else 'A'}"
+
+
+class TrackAnalysis:
+    """한 곡에 대해 조금씩 쌓아 가는 BPM / 키 추정."""
+
+    def __init__(self) -> None:
+        self.acf: np.ndarray | None = None
+        self.chroma = np.zeros(12)
+        self.windows = 0
+        self.bpm: float | None = None
+        self.key: str | None = None
+        self.camelot: str | None = None
+
+    def add(self, x: np.ndarray) -> None:
+        ac = onset_acf(x)
+        if ac is not None:
+            self.acf = ac if self.acf is None else self.acf + ac
+            self.windows += 1
+            bpm, conf = bpm_from_acf(self.acf / self.windows)
+            if bpm and conf > 1.3:
+                self.bpm = round(bpm, 1)
+        ch = chroma(x)
+        if ch is not None:
+            self.chroma += ch
+            k = key_from_chroma(self.chroma)
+            if k:
+                self.key, self.camelot = k
