@@ -28,7 +28,7 @@ if os.getenv("VOICE_DEBUG", "").strip() in ("1", "true", "yes"):
     class _VoiceOnly(logging.Filter):
         def filter(self, r: logging.LogRecord) -> bool:
             msg = r.getMessage()
-            if "'op': 4," in msg or "secret_key" in msg:
+            if "'op': 4," in msg or "secret_key" in msg or "'token'" in msg:
                 return False
             return r.name != "discord.gateway" or any(
                 k in msg for k in ("Voice", "voice", "DAVE", "MLS", "transition", "epoch"))
