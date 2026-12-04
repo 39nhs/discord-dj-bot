@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from typing import TYPE_CHECKING, Callable
 
@@ -45,13 +47,29 @@ class DJBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.manager = PlayerManager(self, self.cfg, self.store, self._pads)
         await self.add_cog(Music(self, self.manager))
-        if self.cfg.dev_guild_id:
-            guild = discord.Object(id=self.cfg.dev_guild_id)
+        guild = discord.Object(id=self.cfg.dev_guild_id) if self.cfg.dev_guild_id else None
+        if guild:
             self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
+        # 명령이 바뀌었을 때만 동기화 (매번 하면 재시작할 때 디스코드가 1분씩 기다리게 함)
+        cmds = sorted((c.to_dict(self.tree) for c in self.tree.get_commands(guild=guild)), key=lambda d: d["name"])
+        sig = hashlib.sha1(json.dumps([self.application_id, self.cfg.dev_guild_id, cmds],
+                                      sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        stamp = self.cfg.data_dir / ".command-sync"
+        try:
+            same = stamp.read_text().strip() == sig
+        except OSError:
+            same = False
+        if same:
+            log.info("명령 %d개 그대로 (동기화 건너뜀)", len(cmds))
+            return
+        synced = await self.tree.sync(guild=guild)
+        try:
+            stamp.write_text(sig)
+        except OSError:
+            pass
+        if guild:
             log.info("개발 서버(%s)에 명령 %d개 동기화", self.cfg.dev_guild_id, len(synced))
         else:
-            synced = await self.tree.sync()
             log.info("전역 명령 %d개 동기화 (반영까지 몇 분 걸릴 수 있음)", len(synced))
 
     async def on_ready(self) -> None:
