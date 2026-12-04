@@ -240,60 +240,127 @@ class EffectState:
         return " · ".join(bits) if bits else "없음"
 
 
-# 원클릭 DJ 씬 (이펙트 + EQ 조합)
-BUILTIN_SCENES: dict[str, dict] = {
-    "club": {"active": ["bassboost", "wide", "normalize"], "eq": EQ_PRESETS["club"]},
-    "party": {"active": ["nightcore", "bassboost"], "eq": EQ_PRESETS["edm"]},
-    "chill": {"active": ["lofi", "reverb"], "speed": 0.95},
-    "slowed-reverb": {"active": ["daycore", "reverb"]},
-    "concert": {"active": ["reverb", "wide", "crystal"]},
-    "car": {"active": ["subbass", "bassboost"], "eq": EQ_PRESETS["bass"]},
-    "space": {"active": ["8d", "phaser", "echo"]},
-    "radio": {"active": ["radio"]},
-    "hiphop": {"active": ["subbass"], "eq": EQ_PRESETS["bass"], "bass": 3},
-    "kpop": {"active": ["crystal", "wide"], "eq": EQ_PRESETS["pop"]},
-    "rock": {"active": ["crystal"], "eq": EQ_PRESETS["rock"], "treble": 2},
-    "jazzbar": {"active": ["reverb"], "eq": EQ_PRESETS["soft"], "treble": -2},
-    "festival": {"active": ["bassboost", "wide", "reverb", "normalize"], "eq": EQ_PRESETS["edm"]},
-    "dawn": {"active": ["vaporwave", "reverb", "lofi"]},
-    "nightcore8d": {"active": ["nightcore", "8d"]},
-    "spedup": {"speed": 1.15, "pitch": 2},
-    "dream": {"active": ["chorus", "reverb", "wide"], "treble": -2},
-    "cave": {"active": ["echo", "reverb"], "treble": -6},
-    "vinyl": {"active": ["lofi", "mono"], "eq": EQ_PRESETS["soft"]},
-    "chipmunk": {"pitch": 7},
-    "deep": {"pitch": -5, "bass": 3},
-    "haunted": {"active": ["vibrato", "reverb"], "pitch": -3, "speed": 0.95},
-    "gym": {"active": ["bassboost", "normalize"], "speed": 1.1},
-    "study": {"active": ["lofi", "normalize"], "speed": 0.95, "treble": -3},
-}
+# 장르별 사운드 프리셋 (이펙트 + EQ 조합). 장르마다 4개 이상.
+# EQ 10밴드: 31 62 125 250 500 1k 2k 4k 8k 16k (dB, -12~+12)
+_P = EQ_PRESETS
+GENRES: list[dict] = [
+    {"key": "hiphop", "label": "힙합", "emoji": "🎤", "hue": 28, "scenes": [
+        ("hiphop", "🎤", "힙합 기본", {"active": ["subbass"], "eq": _P["bass"], "bass": 3}),
+        ("hh-boombap", "🥁", "붐뱁 펀치", {"active": ["normalize"], "eq": [5, 5, 3, 0, -1, 0, 1, 2, 1, 0], "bass": 2}),
+        ("hh-oldschool", "📻", "올드스쿨 LP", {"active": ["lofi"], "eq": [3, 3, 2, 1, 0, 0, -1, -2, -3, -4]}),
+        ("club", "🕺", "클럽 힙합", {"active": ["bassboost", "wide", "normalize"], "eq": _P["club"]}),
+    ]},
+    {"key": "trap", "label": "트랩·퐁크", "emoji": "🔥", "hue": 8, "scenes": [
+        ("trap-808", "💣", "808 폭격", {"active": ["subbass", "bassboost"], "eq": [8, 7, 3, -1, -2, 0, 0, 2, 3, 3]}),
+        ("trap-dark", "🌑", "다크 트랩", {"active": ["reverb"], "eq": [6, 5, 2, 0, -1, -1, 0, 1, 0, -2], "pitch": -1}),
+        ("trap-phonk", "🚘", "퐁크 드리프트", {"active": ["distortion", "bassboost"], "eq": [7, 6, 2, 0, -2, 0, 2, 3, 2, 0]}),
+        ("trap-rage", "⚡", "레이지", {"active": ["wide", "crystal", "normalize"], "eq": [6, 5, 1, -1, -2, 1, 3, 4, 4, 3], "speed": 1.05}),
+    ]},
+    {"key": "kpop", "label": "K-POP", "emoji": "💖", "hue": 330, "scenes": [
+        ("kpop", "💖", "K-POP 기본", {"active": ["crystal", "wide"], "eq": _P["pop"]}),
+        ("kp-vocal", "🎙️", "보컬 강조", {"active": ["normalize"], "eq": _P["vocal"]}),
+        ("kp-concert", "🏟️", "콘서트 현장", {"active": ["reverb", "wide", "bassboost"], "eq": [4, 4, 2, 0, 0, 1, 2, 2, 2, 2]}),
+        ("spedup", "⏩", "스피드업 챌린지", {"speed": 1.15, "pitch": 2, "active": ["crystal"]}),
+    ]},
+    {"key": "edm", "label": "EDM", "emoji": "🎆", "hue": 285, "scenes": [
+        ("festival", "🎆", "메인 스테이지", {"active": ["bassboost", "wide", "reverb", "normalize"], "eq": _P["edm"]}),
+        ("party", "🎉", "파티", {"active": ["nightcore", "bassboost"], "eq": _P["edm"]}),
+        ("edm-drop", "💥", "드랍 대기", {"active": ["subbass"], "eq": [8, 7, 2, -2, -3, 0, 1, 3, 5, 5]}),
+        ("edm-trance", "🌌", "트랜스 공간감", {"active": ["reverb", "wide", "phaser"], "eq": [3, 2, 0, 0, 0, 1, 2, 3, 4, 4]}),
+        ("nightcore8d", "🌙", "나이트코어 8D", {"active": ["nightcore", "8d"]}),
+    ]},
+    {"key": "house", "label": "하우스", "emoji": "🏠", "hue": 200, "scenes": [
+        ("hs-deep", "🌊", "딥 하우스", {"active": ["wide"], "eq": [4, 5, 3, 1, 0, -1, -1, 0, 1, 1], "treble": -3}),
+        ("hs-funky", "🎛️", "펑키 하우스", {"active": ["crystal"], "eq": [4, 3, 1, 0, 0, 1, 2, 2, 3, 2]}),
+        ("hs-club", "🔊", "클럽 하우스", {"active": ["bassboost", "normalize"], "eq": _P["club"]}),
+        ("hs-sunset", "🌇", "선셋 루프탑", {"active": ["reverb", "wide"], "eq": _P["soft"], "treble": -2}),
+    ]},
+    {"key": "techno", "label": "테크노", "emoji": "⚙️", "hue": 180, "scenes": [
+        ("tc-under", "🏚️", "언더그라운드", {"active": ["subbass"], "eq": [7, 6, 3, 0, -2, -2, 0, 1, 2, 1], "bass": 2}),
+        ("tc-indus", "🏭", "인더스트리얼", {"active": ["distortion"], "eq": [5, 4, 1, 0, 0, 2, 3, 2, 0, -2]}),
+        ("tc-minimal", "➖", "미니멀", {"active": ["normalize", "mono"], "eq": [5, 4, 1, 0, -1, 0, 0, 1, 2, 1]}),
+        ("tc-warehouse", "📦", "창고 레이브", {"active": ["reverb", "echo", "bassboost"]}),
+    ]},
+    {"key": "rock", "label": "록·메탈", "emoji": "🎸", "hue": 0, "scenes": [
+        ("rock", "🎸", "록 기본", {"active": ["crystal"], "eq": _P["rock"], "treble": 2}),
+        ("rk-stadium", "🏟️", "스타디움 록", {"active": ["reverb", "wide"], "eq": _P["rock"]}),
+        ("rk-metal", "🤘", "메탈 하이게인", {"active": ["distortion"], "eq": [4, 3, 0, -2, -3, 0, 3, 4, 3, 1]}),
+        ("rk-garage", "🚪", "개러지 록", {"active": ["mono"], "eq": [2, 2, 1, 1, 2, 2, 1, 0, -2, -3]}),
+    ]},
+    {"key": "jazz", "label": "재즈·블루스", "emoji": "🎷", "hue": 45, "scenes": [
+        ("jazzbar", "🎷", "재즈 바", {"active": ["reverb"], "eq": _P["soft"], "treble": -2}),
+        ("jz-vinyl", "📀", "빈티지 재즈 LP", {"active": ["lofi", "mono"], "eq": [0, 1, 2, 2, 1, 0, -1, -2, -4, -6]}),
+        ("jz-bigband", "🎺", "스윙 빅밴드", {"active": ["wide", "reverb"], "eq": [1, 2, 2, 1, 1, 1, 2, 2, 1, 0]}),
+        ("jz-blues", "🥃", "블루스 라운지", {"active": ["reverb"], "eq": [2, 3, 3, 2, 0, -1, 0, 0, -1, -2], "bass": 2}),
+    ]},
+    {"key": "rnb", "label": "R&B·소울", "emoji": "💜", "hue": 270, "scenes": [
+        ("rb-modern", "💜", "모던 R&B", {"active": ["subbass", "wide"], "eq": [5, 4, 2, 0, -1, 0, 1, 1, 2, 2]}),
+        ("rb-neosoul", "🌿", "네오소울", {"active": ["chorus"], "eq": [3, 3, 2, 1, 0, 0, 0, -1, -1, -2], "treble": -2}),
+        ("rb-slowjam", "🕯️", "슬로우잼", {"active": ["daycore", "reverb", "wide"], "eq": [4, 4, 2, 1, 0, 0, 0, -1, -1, -2]}),
+        ("rb-vocal", "✨", "보컬 스포트라이트", {"active": ["crystal"], "eq": _P["vocal"]}),
+    ]},
+    {"key": "ballad", "label": "발라드·어쿠스틱", "emoji": "🎹", "hue": 160, "scenes": [
+        ("bl-emotion", "💧", "감성 발라드", {"active": ["reverb"], "eq": [1, 1, 1, 1, 1, 2, 2, 1, 0, -1]}),
+        ("bl-acoustic", "🪕", "어쿠스틱 라이브", {"active": ["crystal"], "eq": [0, 1, 2, 1, 0, 1, 2, 2, 2, 1]}),
+        ("dawn", "🥀", "새벽 감성", {"active": ["vaporwave", "reverb", "lofi"]}),
+        ("bl-cafe", "☕", "카페 BGM", {"active": ["normalize"], "eq": _P["soft"], "treble": -3}),
+    ]},
+    {"key": "lofi", "label": "로파이·칠", "emoji": "☁️", "hue": 40, "scenes": [
+        ("study", "📚", "공부용 로파이", {"active": ["lofi", "normalize"], "speed": 0.95, "treble": -3}),
+        ("chill", "🛋️", "칠", {"active": ["lofi", "reverb"], "speed": 0.95}),
+        ("lf-rain", "🌧️", "비 오는 날", {"active": ["lofi", "reverb"], "treble": -5}),
+        ("slowed-reverb", "🌫️", "슬로우+리버브", {"active": ["daycore", "reverb"]}),
+        ("dream", "☁️", "몽환", {"active": ["chorus", "reverb", "wide"], "treble": -2}),
+    ]},
+    {"key": "retro", "label": "레트로·시티팝", "emoji": "📼", "hue": 300, "scenes": [
+        ("rt-citypop", "🌃", "시티팝 80s", {"active": ["chorus", "wide"], "eq": [2, 3, 2, 0, 0, 1, 2, 3, 2, 1]}),
+        ("rt-vapor", "🌴", "베이퍼웨이브", {"active": ["vaporwave", "chorus", "reverb"]}),
+        ("rt-tape", "📼", "늘어진 카세트", {"active": ["lofi", "vibrato"]}),
+        ("radio", "📡", "옛날 라디오", {"active": ["radio"]}),
+        ("vinyl", "📀", "LP판", {"active": ["lofi", "mono"], "eq": _P["soft"]}),
+        ("rt-8bit", "👾", "8비트 감성", {"active": ["lofi", "mono"], "eq": [-3, -2, 0, 2, 3, 3, 2, 0, -2, -4]}),
+    ]},
+    {"key": "latin", "label": "라틴·레게톤", "emoji": "💃", "hue": 15, "scenes": [
+        ("lt-reggaeton", "💃", "레게톤 바운스", {"active": ["bassboost"], "eq": [6, 5, 2, 0, -1, 0, 1, 2, 3, 2]}),
+        ("lt-party", "🎊", "라틴 파티", {"active": ["wide", "crystal"], "eq": _P["pop"]}),
+        ("lt-salsa", "🌶️", "살사 라이브", {"active": ["reverb"], "eq": [1, 2, 2, 1, 0, 1, 2, 3, 2, 1]}),
+        ("lt-bossa", "🏖️", "보사노바", {"active": ["reverb"], "eq": _P["soft"], "treble": -2, "speed": 0.97}),
+    ]},
+    {"key": "classic", "label": "클래식·OST", "emoji": "🎻", "hue": 230, "scenes": [
+        ("concert", "🏛️", "콘서트홀", {"active": ["reverb", "wide", "crystal"]}),
+        ("cl-cinema", "🎬", "영화관 사운드", {"active": ["subbass", "wide", "reverb"], "eq": [5, 4, 2, 0, 0, 0, 1, 2, 3, 3]}),
+        ("cl-piano", "🎹", "피아노 독주", {"active": ["reverb"], "eq": [0, 0, 1, 1, 0, 0, 1, 1, 0, -1]}),
+        ("cl-orch", "🎻", "오케스트라 웅장", {"active": ["reverb", "wide", "normalize"], "bass": 2}),
+    ]},
+    {"key": "mood", "label": "상황별", "emoji": "🎯", "hue": 100, "scenes": [
+        ("gym", "💪", "운동할 때", {"active": ["bassboost", "normalize"], "speed": 1.1}),
+        ("car", "🚗", "차 안 우퍼", {"active": ["subbass", "bassboost"], "eq": _P["bass"]}),
+        ("md-game", "🎮", "게임할 때", {"active": ["bassboost", "wide", "crystal"]}),
+        ("md-sleep", "😴", "잠잘 때", {"active": ["lofi", "normalize"], "speed": 0.9, "treble": -6}),
+    ]},
+    {"key": "fun", "label": "재미", "emoji": "🤪", "hue": 60, "scenes": [
+        ("chipmunk", "🐿️", "다람쥐 목소리", {"pitch": 7}),
+        ("deep", "🐻", "굵은 목소리", {"pitch": -5, "bass": 3}),
+        ("haunted", "👻", "공포 영화", {"active": ["vibrato", "reverb"], "pitch": -3, "speed": 0.95}),
+        ("cave", "🕳️", "동굴", {"active": ["echo", "reverb"], "treble": -6}),
+        ("space", "🪐", "우주", {"active": ["8d", "phaser", "echo"]}),
+        ("fn-karaoke", "🎶", "노래방", {"active": ["karaoke", "reverb"]}),
+        ("fn-phone", "☎️", "전화 통화", {"active": ["telephone"]}),
+        ("fn-underwater", "🐠", "물속", {"active": ["underwater"]}),
+    ]},
+]
 
-SCENE_LABELS = {
-    "club": "🕺 클럽",
-    "party": "🎉 파티",
-    "chill": "☕ 칠",
-    "slowed-reverb": "🌫️ 슬로우+리버브",
-    "concert": "🏟️ 콘서트홀",
-    "car": "🚗 차 안 우퍼",
-    "space": "🪐 우주",
-    "radio": "📡 옛날 라디오",
-    "hiphop": "🎤 힙합",
-    "kpop": "💖 K-POP",
-    "rock": "🎸 록",
-    "jazzbar": "🎷 재즈 바",
-    "festival": "🎆 페스티벌",
-    "dawn": "🥀 새벽 감성",
-    "nightcore8d": "🌙 나이트코어 8D",
-    "spedup": "⚡ 스피드업",
-    "dream": "☁️ 몽환",
-    "cave": "🕳️ 동굴",
-    "vinyl": "📀 LP판",
-    "chipmunk": "🐿️ 다람쥐 목소리",
-    "deep": "🐻 굵은 목소리",
-    "haunted": "👻 공포 영화",
-    "gym": "💪 운동할 때",
-    "study": "📚 공부할 때",
-}
+# 아래 셋은 위 GENRES에서 자동으로 만들어짐
+BUILTIN_SCENES: dict[str, dict] = {}   # 키 → 이펙트 상태
+SCENE_LABELS: dict[str, str] = {}      # 키 → "이모지 이름"
+SCENE_GENRE: dict[str, str] = {}       # 키 → 장르 키
+for _g in GENRES:
+    for _key, _emoji, _name, _state in _g["scenes"]:
+        assert _key not in BUILTIN_SCENES, _key
+        BUILTIN_SCENES[_key] = _state
+        SCENE_LABELS[_key] = f"{_emoji} {_name}"
+        SCENE_GENRE[_key] = _g["key"]
+GENRE_LABELS = {g["key"]: f"{g['emoji']} {g['label']}" for g in GENRES}
 
 
 def fmt_time(sec: float | None) -> str:

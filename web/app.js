@@ -24,6 +24,7 @@
   let mode = store.get("mode", "latch");
   let size = store.get("size", "m");
   let kit = store.get("kit", "hiphop");
+  let genre = store.get("genre", "all");
   const dragging = new Set(); // 사용자가 지금 만지고 있는 슬라이더
   const KEYS = "1234567890qwertyuiopasdfghjklzxcvbnm".split("");
   const LP_KEYS = "1234qwerasdfzxcv".split("");   // 4x4 런치패드 배치
@@ -271,10 +272,10 @@
         hue: (k.hue + Math.floor(i / 4) * 22 + (i % 4) * 6) % 360, on: false }));
     }
     if (tab === "scene") {
-      const act = (p?.effects.active || []).slice().sort().join();
-      return catalog.scenes.map((s, i) => {
+      const hueOf = Object.fromEntries((catalog.genres || []).map((g) => [g.key, g.hue]));
+      return catalog.scenes.filter((s) => genre === "all" || s.genre === genre).map((s) => {
         const [emoji, ...rest] = s.label.split(" ");
-        return { kind: "scene", key: s.key, emoji, label: rest.join(" "), hue: HUES[(i * 3) % HUES.length], on: false, _act: act };
+        return { kind: "scene", key: s.key, emoji, label: rest.join(" "), hue: hueOf[s.genre] ?? 200, on: p?.scene === s.key };
       });
     }
     if (tab === "sfx") return (p?.sfx || []).map((s, i) => {
@@ -292,7 +293,7 @@
     const grid = $("#padGrid");
     const items = padItems();
     renderKitBar();
-    const sig = tab + "|" + kit + "|" + mode + "|" + items.map((x) => x.key + ":" + x.label).join("|");
+    const sig = tab + "|" + kit + "|" + genre + "|" + mode + "|" + items.map((x) => x.key + ":" + x.label).join("|");
     if (grid.dataset.sig !== sig) {
       grid.dataset.sig = sig;
       grid.className = "pad-grid size-" + size + (tab === "lp" ? " lp" : "");
@@ -320,6 +321,7 @@
       const it = items.find((x) => x.key === b.dataset.key);
       if (!it) return;
       if (b.dataset.kind === "fx") b.classList.toggle("on", it.on || held.has(it.key));
+      if (b.dataset.kind === "scene") b.classList.toggle("on", it.on);
     });
     $$("#tabsBar button, .tabs button").forEach((t) => t.classList.toggle("on", t.dataset.tab === tab));
     $$("#modeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.mode === mode));
@@ -331,7 +333,16 @@
   }
   function renderKitBar() {
     const bar = $("#kitBar");
-    bar.hidden = tab !== "lp";
+    bar.hidden = tab !== "lp" && tab !== "scene";
+    if (tab === "scene") {
+      const gs = catalog.genres || [];
+      const sig = "g|" + genre + "|" + gs.length;
+      if (bar.dataset.sig === sig) return;
+      bar.dataset.sig = sig;
+      bar.innerHTML = `<button class="chip${genre === "all" ? " on" : ""}" style="--h:200" data-genre="all">전체 ${catalog.scenes.length}</button>` +
+        gs.map((g) => `<button class="chip${g.key === genre ? " on" : ""}" style="--h:${g.hue}" data-genre="${esc(g.key)}">${esc(g.emoji)} ${esc(g.label)}</button>`).join("");
+      return;
+    }
     if (tab !== "lp") return;
     const sig = kit + "|" + (catalog.kits || []).map((k) => k.key).join(",");
     if (bar.dataset.sig === sig) return;
@@ -343,6 +354,8 @@
   function warmKit() { if (kit) send("lp_warm", { kit }); }
   $("#kitBar").addEventListener("click", (ev) => {
     if (ev.target.closest("[data-kit-rescan]")) { send("lp_rescan"); return; }
+    const g = ev.target.closest("[data-genre]");
+    if (g) { genre = g.dataset.genre; store.set("genre", genre); renderPads(); return; }
     const b = ev.target.closest("[data-kit]"); if (!b) return;
     kit = b.dataset.kit; store.set("kit", kit); warmKit(); renderPads();
   });

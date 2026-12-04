@@ -22,7 +22,9 @@ import discord
 from aiohttp import WSMsgType, web
 
 from .config import ROOT, Config, set_env_value
-from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, SCENE_LABELS, EffectState
+from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, GENRES, SCENE_GENRE, SCENE_LABELS, EffectState
+
+_SCENE_STATES = {k: EffectState.from_dict(v).to_dict() for k, v in BUILTIN_SCENES.items()}
 from .launchpad import BUILTIN_KITS, PadBank
 from .player import BUILTIN_SFX, GuildPlayer
 from .sources import ResolveError, Track
@@ -151,7 +153,8 @@ def catalog() -> dict:
     return {
         "fx": [{"key": f.key, "label": f.label, "emoji": f.emoji, "desc": f.desc, "rate": f.tempo != 1.0}
                for f in FX.values()],
-        "scenes": [{"key": k, "label": v} for k, v in SCENE_LABELS.items()],
+        "scenes": [{"key": k, "label": v, "genre": SCENE_GENRE[k]} for k, v in SCENE_LABELS.items()],
+        "genres": [{"key": g["key"], "label": g["label"], "emoji": g["emoji"], "hue": g["hue"]} for g in GENRES],
         "eq_labels": EQ_LABELS,
         "eq_presets": {k: v for k, v in EQ_PRESETS.items()},
     }
@@ -412,6 +415,7 @@ class WebServer:
             "history_len": len(p.history), "effects": p.effects.to_dict(), "presets": presets,
             "sfx": [{"key": k, "label": v} for k, v in p.sfx_names().items()],
             "holding": list(hold[1]) if hold else [],
+            "scene": next((k for k, v in _SCENE_STATES.items() if v == p.effects.to_dict()), None),
         }
         st["pos"] = p.position() if p.current else None
         return st

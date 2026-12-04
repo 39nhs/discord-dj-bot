@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from .effects import BUILTIN_SCENES, EQ_PRESETS, FX, SCENE_LABELS, EffectState, fmt_time
+from .effects import BUILTIN_SCENES, EQ_PRESETS, FX, GENRES, SCENE_LABELS, EffectState, fmt_time
 
 if TYPE_CHECKING:
     from .player import GuildPlayer
@@ -230,15 +230,16 @@ class SceneSelect(discord.ui.Select):
                          options=[discord.SelectOption(label="-", value="-")], row=3)
 
     def sync(self) -> None:
-        # 디스코드 메뉴는 25개까지: 초기화 + 내 프리셋(최대 10) + 나머지는 씬
+        # 디스코드 메뉴는 25개까지: 초기화 + 내 프리셋(최대 8) + 장르별 대표 프리셋 1개씩 (전체는 /scene 또는 웹)
         opts = [discord.SelectOption(label="모든 효과 초기화", value="reset", emoji="🧹")]
-        for name in list(self.p.store.presets(self.p.guild.id))[:10]:
+        for name in list(self.p.store.presets(self.p.guild.id))[:8]:
             opts.append(discord.SelectOption(label=f"프리셋: {name}"[:100], value=f"preset:{name}"[:100], emoji="💾"))
-        for k, label in SCENE_LABELS.items():
+        for g in GENRES:
             if len(opts) >= 25:
                 break
-            emoji, _, text = label.partition(" ")
-            opts.append(discord.SelectOption(label=f"씬: {text}", value=f"scene:{k}", emoji=emoji))
+            k = g["scenes"][0][0]
+            emoji, _, text = SCENE_LABELS[k].partition(" ")
+            opts.append(discord.SelectOption(label=f"{g['label']}: {text}"[:100], value=f"scene:{k}", emoji=emoji))
         self.options = opts
 
     async def callback(self, it: discord.Interaction) -> None:

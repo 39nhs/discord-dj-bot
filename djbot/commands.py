@@ -9,7 +9,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from .effects import (BUILTIN_SCENES, EQ_BANDS, EQ_LABELS, EQ_PRESETS, FX, SCENE_LABELS, EffectState,
+from .effects import (BUILTIN_SCENES, EQ_BANDS, EQ_LABELS, EQ_PRESETS, FX, GENRE_LABELS, SCENE_GENRE,
+                      SCENE_LABELS, EffectState,
                       fmt_time, parse_time, test_chain_with_ffmpeg, validate_custom_chain)
 from .panel import check_control, queue_embed
 from .player import GuildPlayer, PlayerManager
@@ -31,7 +32,6 @@ async def reply(it: discord.Interaction, content: str | None = None, *, ephemera
 
 EQ_CHOICES = [app_commands.Choice(name=label, value=i) for i, label in enumerate(EQ_LABELS)]
 EQ_PRESET_CHOICES = [app_commands.Choice(name=k, value=k) for k in EQ_PRESETS]
-SCENE_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in SCENE_LABELS.items()]
 REPEAT_CHOICES = [
     app_commands.Choice(name="끄기", value="off"),
     app_commands.Choice(name="전체 반복", value="queue"),
@@ -316,14 +316,30 @@ class Music(commands.Cog):
         await p.apply_effects()
         await reply(it, f"🥁 베이스 **{p.effects.bass:+g}dB** · ✨ 트레블 **{p.effects.treble:+g}dB**")
 
-    @app_commands.command(name="scene", description="원클릭 DJ 씬 (이펙트+EQ 조합)")
-    @app_commands.choices(name=SCENE_CHOICES)
-    async def scene(self, it: discord.Interaction, name: app_commands.Choice[str]) -> None:
+    async def _scene_autocomplete(self, it: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        cur = current.strip().lower()
+        out = []
+        for k, label in SCENE_LABELS.items():
+            genre = GENRE_LABELS[SCENE_GENRE[k]].split(" ", 1)[1]
+            name = f"{genre} · {label.split(' ', 1)[1]}"
+            if not cur or cur in name.lower() or cur in k:
+                out.append(app_commands.Choice(name=name, value=k))
+        return out[:25]
+
+    @app_commands.command(name="scene", description="장르별 사운드 프리셋 (장르나 이름으로 검색)")
+    @app_commands.describe(name="예: 힙합, 트랩, K-POP, EDM, 재즈, 로파이 …")
+    @app_commands.autocomplete(name=_scene_autocomplete)
+    async def scene(self, it: discord.Interaction, name: str) -> None:
+        if name not in BUILTIN_SCENES:  # 자동완성 대신 글자를 직접 친 경우 이름으로 찾기
+            hit = [k for k, v in SCENE_LABELS.items() if name.strip() and name.strip() in v]
+            if not hit:
+                raise UserError("그런 프리셋이 없어요. 장르 이름을 치면 목록이 나와요.")
+            name = hit[0]
         p = await self.player_for(it)
-        p.effects = EffectState.from_dict(BUILTIN_SCENES[name.value])
+        p.effects = EffectState.from_dict(BUILTIN_SCENES[name])
         await it.response.defer()
         await p.apply_effects()
-        await reply(it, f"{name.name} 씬 적용! → {p.effects.describe()}")
+        await reply(it, f"{SCENE_LABELS[name]} ({GENRE_LABELS[SCENE_GENRE[name]]}) 적용! → {p.effects.describe()}")
 
     @app_commands.command(name="reset", description="모든 이펙트/EQ/속도/피치 초기화")
     async def reset(self, it: discord.Interaction) -> None:
@@ -524,7 +540,7 @@ class Music(commands.Cog):
             "`/eq band` `/eq preset` 10밴드 EQ"))
         e.add_field(name="🎛️ 이펙트", inline=False, value=(
             "`/fx toggle` 나이트코어·8D·리버브·로파이·보컬제거 등 23종 (여러 개 동시 적용)\n"
-            "`/scene` 원클릭 씬 · `/preset save/load` 내 조합 저장\n"
+            "`/scene 장르` 장르별 프리셋 72개 · `/preset save/load` 내 조합 저장\n"
             "`/sfx play` 에어혼·사이렌·빌드업 등 효과음 겹치기 (sfx 폴더에 mp3 넣으면 추가)\n"
             "`/customfx set` FFmpeg 필터 직접 입력 (관리자)"))
         e.add_field(name="🕹️ 패널", inline=False, value="`/panel` 버튼·메뉴로 전부 조작할 수 있는 DJ 패널")
