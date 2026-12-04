@@ -349,14 +349,16 @@ class Mixer(discord.AudioSource):
         return self.chs[self.main].tails
 
     # ================= 플레이어(이벤트 루프)에서 호출 =================
-    def swap(self, stream: PCMStream, fade_sec: float = 0.0, align: bool = False) -> None:
-        """새 스트림으로 교체. 새 스트림이 준비될 때까지 기존 소리를 유지하다가 크로스페이드."""
+    def swap(self, stream: PCMStream, fade_sec: float = 0.0, align: bool = False, at: float | None = None) -> None:
+        """새 스트림으로 교체. 새 스트림이 준비될 때까지 기존 소리를 유지하다가 크로스페이드.
+        at 을 주면 지금 곡이 그 위치(초)에 닿는 순간 바꾼다 (구간 반복을 끊김 없이)."""
         with self.lock:
             if self.pending:
                 self.pending.close()
             self.pending = stream
             self.pending_fade = _frames(fade_sec)
             self.pending_align = align
+            self.pending_at = at
             self._drop_next()
             self._idle = 0
 
@@ -597,6 +599,8 @@ class Mixer(discord.AudioSource):
             self.pending = None
             self._promote(p, 0)
             return
+        if getattr(self, "pending_at", None) is not None and c.position < self.pending_at and not c.finished:
+            return   # 예약된 위치까지는 지금 소리 그대로
         if self.pending_align:
             # 새 스트림을 기존 스트림 위치까지 빨리감기 (FFmpeg가 실시간보다 빨리 만들어줌)
             target = c.position

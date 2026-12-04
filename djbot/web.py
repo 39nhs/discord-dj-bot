@@ -23,10 +23,11 @@ import discord
 from aiohttp import WSMsgType, web
 
 from .config import ROOT, Config, set_env_value
-from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, GENRES, SCENE_GENRE, SCENE_LABELS, EffectState
+from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, GENRES, SCENE_GENRE, SCENE_LABELS, EffectState, fmt_time
 
 _SCENE_STATES = {k: EffectState.from_dict(v).to_dict() for k, v in BUILTIN_SCENES.items()}
 from .deck import LOOP_BEATS
+from .instrument import INSTRUMENTS, catalog as instrument_catalog
 from .launchpad import BUILTIN_KITS, PadBank
 from .player import BUILTIN_SFX, TRANSITIONS, GuildPlayer
 from .sources import ResolveError, Track
@@ -174,6 +175,7 @@ def catalog() -> dict:
         "eq_presets": {k: v for k, v in EQ_PRESETS.items()},
         "loop_beats": LOOP_BEATS,
         "transitions": [{"key": k, "label": v} for k, v in TRANSITIONS.items()],
+        "instruments": instrument_catalog(),
     }
 
 
@@ -548,6 +550,8 @@ class WebServer:
             "dj": p.dj_state(),
             "voice_info": p.voice_info(),
             "beat": p.beat_state(),
+            "keys": p.keys_state(),
+            "ab": list(p.ab) if p.ab else None,
         }
         st["recordings"] = self.recordings()
         st["pos"] = p.position() if p.current else None
@@ -890,6 +894,26 @@ class WebServer:
             p.effects.toggle(key)
         await self._apply_soon(p)
 
+    async def op_ab(self, c: Conn, d: dict) -> str:
+        """구간 반복: {a, b} 로 설정, {clear: true} 로 해제."""
+        p = self._player(c, True)
+        if d.get("clear"):
+            p.set_ab(None, None)
+            return "구간 반복을 껐어요."
+        ab = p.set_ab(self._num(d, "a", 0, 86400), self._num(d, "b", 0, 86400))
+        if ab is None:
+            raise OpError("지금 곡에서는 구간 반복을 쓸 수 없어요.")
+        return f"🔁 {fmt_time(ab[0])} ~ {fmt_time(ab[1])} 구간 반복"
+
+    async def op_fx_amount(self, c: Conn, d: dict) -> None:
+        """이펙트 세기 (0~200%, 100% = 기본). 꺼져 있던 이펙트면 켜면서 세기 적용."""
+        p = self._player(c)
+        key = self._fx_key(d)
+        p.effects.set_amount(key, self._num(d, "amount", 0, 200) / 100)
+        if key not in p.effects.active and d.get("enable", True):
+            p.effects.toggle(key)
+        await self._apply_soon(p)
+
     async def op_fx_hold(self, c: Conn, d: dict) -> None:
         """누르고 있는 동안만 이펙트 (손을 떼면 원래 상태로)."""
         p = self._player(c)
@@ -1013,6 +1037,34 @@ class WebServer:
             p = bot.manager.peek(c.guild_id)
             if p is not None:
                 p.pad_ready()
+
+    # ---- 가상악기 (건반 탭 / MIDI 키보드) ----
+    async def op_note(self, c: Conn, d: dict) -> None:
+        try:
+            n = int(d.get("n"))
+        except (TypeError, ValueError):
+            raise OpError("음 번호가 이상해요.")
+        if d.get("on"):
+            p = await self._ensure_voice(c)
+            p.note_on(n, int(self._num(d, "v", 1, 127)) if "v" in d else 100, d.get("inst"))
+        else:
+            bot = self._bot()
+            p = bot.manager.peek(c.guild_id) if bot and bot.manager and c.guild_id else None
+            if p is not None:
+                p.note_off(n)
+
+    async def op_keys_set(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        if "inst" in d:
+            if d["inst"] not in INSTRUMENTS:
+                raise OpError("그런 악기가 없어요.")
+            p.keys.inst = d["inst"]
+        if "pedal" in d:
+            p.keys.set_pedal(bool(d["pedal"]))
+        if "vol" in d:
+            p.keys.gain = self._num(d, "vol", 0, 200) / 100
+        if d.get("panic"):
+            p.keys.all_off()
 
     # ---- 비트 녹음 (런치패드 루프) ----
     async def op_beat_rec(self, c: Conn, d: dict) -> str:

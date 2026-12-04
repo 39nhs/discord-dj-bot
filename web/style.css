@@ -656,3 +656,57 @@ input.vfader::-webkit-slider-thumb { width: 26px; height: 14px; margin: 0 0 0 -1
   .mx { gap: 8px; padding: 8px; }
   .strip { gap: 2px; }
 }
+
+/* ---- 건반 (가상악기) ---- */
+.keys-panel { display: flex; flex-direction: column; gap: 12px; }
+.keys-panel[hidden] { display: none; }
+.kp-insts { display: flex; flex-wrap: wrap; gap: 6px; }
+.kp-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.kp-row .seg b { padding: 0 10px; font: 700 13px ui-monospace, Consolas, monospace; align-self: center; }
+#kpPedal.on { background: hsl(140 70% 45%); color: #04140a; border-color: transparent; }
+.piano { position: relative; display: flex; height: clamp(150px, 26vw, 230px); user-select: none; touch-action: none;
+  border-radius: 10px; overflow: hidden; box-shadow: 0 6px 20px rgb(0 0 0 / .35); background: #111; }
+.piano .wk { position: relative; flex: 1 1 0; background: linear-gradient(#fdfdfd, #e9e9ee); border-right: 1px solid #b8b8c2;
+  border-radius: 0 0 6px 6px; cursor: pointer; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; padding-bottom: 8px; color: #555; }
+.piano .wk.down { background: linear-gradient(#cfe0ff, #8fb4ff); }
+.piano .bk { position: absolute; top: 0; height: 60%; z-index: 2; background: linear-gradient(#333, #0c0c0c); border-radius: 0 0 5px 5px;
+  box-shadow: 0 3px 4px rgb(0 0 0 / .5); cursor: pointer; display: flex; justify-content: center; align-items: flex-end; padding-bottom: 6px; color: #aaa; }
+.piano .bk.down { background: linear-gradient(#3a64c8, #1d3f99); }
+.piano .pk { font: 700 10px ui-monospace, Consolas, monospace; opacity: .7; }
+.piano .nl { font-size: 11px; font-weight: 700; opacity: .65; margin-top: 2px; }
+@media (max-width: 640px) { .piano .pk { display: none; } }
+
+/* 8x4 (32칸) 런치패드 */
+.pad-grid.lp.n32 { grid-template-columns: repeat(8, minmax(0, 1fr)); max-width: 1180px; gap: 8px; }
+.pad-grid.lp.n32.size-s { max-width: 860px; } .pad-grid.lp.n32.size-l { max-width: 1500px; }
+.pad-grid.lp.n32 .pad .lbl { font-size: 12.5px; }
+.pad-grid.lp.n32 .pad:nth-child(8n+5) { margin-left: 6px; }   /* 4칸씩 구분 (런치패드 드럼 모드처럼) */
+@media (max-width: 760px) {
+  .pad-grid.lp.n32 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .pad-grid.lp.n32 .pad:nth-child(8n+5) { margin-left: 0; }
+}
+
+/* 이펙트 세기 */
+.pad .amtbar { position: absolute; left: 0; bottom: 0; height: 4px; width: calc(var(--amt, .5) * 100%); border-radius: 0 3px 0 var(--pad-radius);
+  background: hsl(var(--h) var(--pad-s) var(--pad-l) / .85); opacity: .55; pointer-events: none; }
+.pad.on .amtbar { background: var(--pad-ink); opacity: .45; }
+.pad .amtv { position: absolute; top: 7px; left: 9px; font: 800 10px ui-monospace, Consolas, monospace; opacity: .8; }
+.fx-amt { margin-top: 12px; display: grid; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--panel-2, rgb(127 127 127 / .08)); }
+.fx-amt[hidden] { display: none; }
+.fx-amt .fa-title { font-weight: 750; font-size: 13px; } .fx-amt .fa-title small { font-weight: 500; opacity: .65; margin-left: 6px; }
+.fx-amt .fa-row { display: grid; grid-template-columns: minmax(110px, 180px) 1fr 52px 28px; gap: 10px; align-items: center; font-size: 13px; }
+.fx-amt .fa-row input { width: 100%; } .fx-amt .fa-row b { font: 700 12px ui-monospace, Consolas, monospace; text-align: right; }
+
+/* 구간 반복 · 반복 상태 표시 */
+.progress .bar { position: relative; }
+.progress .ab { position: absolute; top: -3px; bottom: -3px; background: rgb(46 230 107 / .28); border-left: 2px solid #2ee66b; border-right: 2px solid #2ee66b; border-radius: 3px; pointer-events: none; z-index: 1; }
+.progress .ab.half { border-right: 0; background: rgb(46 230 107 / .14); }
+.progress .ab[hidden] { display: none; }
+.abbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 2px 0 6px; }
+.abbar .abinfo { font-size: 12.5px; opacity: .75; }
+.abbar.active .abinfo { opacity: 1; color: #2ee66b; font-weight: 750; }
+#abA.on, #abB.on { background: rgb(46 230 107 / .2); border-color: #2ee66b; }
+.tag.rep { background: rgb(46 230 107 / .18); border: 1px solid rgb(46 230 107 / .7); color: inherit; font-weight: 750; animation: reppulse 1.6s ease-in-out infinite; }
+.tag.rep.rec { background: rgb(255 59 92 / .18); border-color: rgb(255 59 92 / .8); }
+@keyframes reppulse { 50% { box-shadow: 0 0 0 3px rgb(46 230 107 / .18); } }
+@media (prefers-reduced-motion: reduce) { .tag.rep { animation: none; } }

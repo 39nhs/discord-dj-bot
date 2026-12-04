@@ -6,6 +6,7 @@ import re
 import subprocess
 import os
 from dataclasses import asdict, dataclass, field
+from typing import Callable
 
 SR = 48000
 
@@ -15,40 +16,72 @@ def _rate(r: float) -> str:
     return f"aresample={SR},asetrate={int(round(SR * r))},aresample={SR}"
 
 
+def _lin(a: float, b: float, x: float) -> float:
+    return a + (b - a) * x
+
+
+def _geo(a: float, b: float, x: float) -> float:
+    """주파수처럼 곱으로 변하는 값 (a → b, x=0~1, 1 넘으면 더 진하게)."""
+    return a * (b / a) ** x
+
+
+def _fmtn(x: float) -> str:
+    return f"{x:.4g}"
+
+
 @dataclass(frozen=True)
 class FxDef:
     key: str
     label: str
     emoji: str
-    chain: str
+    make: Callable[[float], str]   # 세기(0~2, 1 = 기본) → FFmpeg 필터
     desc: str
-    tempo: float = 1.0  # 곡 재생 속도에 주는 영향 (위치 계산용)
+    tempo: float = 1.0  # 세기 1일 때 곡 재생 속도에 주는 영향 (위치 계산용)
+
+    @property
+    def chain(self) -> str:
+        return self.make(1.0)
+
+    def tempo_at(self, a: float) -> float:
+        return 1.0 + (self.tempo - 1.0) * a
+
+
+def _echo(a: float) -> str:
+    return f"aecho=0.8:{_fmtn(min(0.95, 0.5 + 0.38 * a))}:140:{_fmtn(min(0.9, 0.35 * a))}"
+
+
+def _reverb(a: float) -> str:
+    d = [0.35, 0.25, 0.18, 0.1]
+    return "aecho=0.8:" + _fmtn(min(0.95, 0.6 + 0.25 * a)) + ":35|80|150|260:" + "|".join(_fmtn(min(0.9, x * a)) for x in d)
 
 
 _FX_LIST = [
-    FxDef("bassboost", "베이스 부스트", "🔊", "bass=g=9:f=90:w=0.7", "저음을 강하게"),
-    FxDef("nightcore", "나이트코어", "🌙", _rate(1.25), "빠르고 높게", tempo=1.25),
-    FxDef("vaporwave", "베이퍼웨이브", "🌴", _rate(0.8), "느리고 낮게", tempo=0.8),
-    FxDef("daycore", "데이코어(슬로우드)", "🐌", _rate(0.9) + ",aecho=0.8:0.8:40|80:0.25|0.15", "살짝 느리게 + 공간감", tempo=0.9),
-    FxDef("8d", "8D 오디오", "🎧", "apulsator=hz=0.08:amount=0.9", "소리가 머리 주위를 회전"),
-    FxDef("karaoke", "노래방(보컬 줄이기)", "🎤", "stereotools=mlev=0.04", "가운데 보컬을 줄임"),
-    FxDef("echo", "에코", "🗻", "aecho=0.8:0.88:140:0.35", "메아리"),
-    FxDef("reverb", "리버브(홀)", "⛪", "aecho=0.8:0.85:35|80|150|260:0.35|0.25|0.18|0.1", "넓은 공간 울림"),
-    FxDef("lofi", "로파이", "📻", "highpass=f=120,lowpass=f=3600,acrusher=bits=12:mix=0.3:mode=log:aa=1", "먹먹한 빈티지"),
-    FxDef("telephone", "전화기", "☎️", "highpass=f=500,lowpass=f=3000", "전화 통화 음질"),
-    FxDef("underwater", "물속", "🌊", "lowpass=f=450", "물속에서 듣는 느낌"),
-    FxDef("tremolo", "트레몰로", "〰️", "tremolo=f=6:d=0.6", "볼륨 떨림"),
-    FxDef("vibrato", "비브라토", "🎻", "vibrato=f=6:d=0.35", "음정 떨림"),
-    FxDef("chorus", "코러스", "👥", "chorus=0.6:0.9:50|60:0.4|0.32:0.25|0.4:2|1.3", "여러 명이 같이"),
-    FxDef("phaser", "페이저", "🌀", "aphaser=in_gain=0.6:out_gain=0.8:delay=3:decay=0.5:speed=0.5", "우주선 소리"),
-    FxDef("flanger", "플랜저", "✈️", "flanger=delay=2:depth=4:speed=0.35", "제트기 스윕"),
-    FxDef("wide", "스테레오 와이드", "↔️", "extrastereo=m=2.0", "좌우를 넓게"),
-    FxDef("mono", "모노", "⏺️", "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1", "좌우 합치기"),
-    FxDef("crystal", "크리스탈", "💎", "crystalizer=i=2", "선명하게"),
-    FxDef("distortion", "디스토션", "🔥", "volume=9dB,asoftclip=type=atan,volume=-7dB", "찌그러진 사운드"),
-    FxDef("radio", "라디오", "📡", "highpass=f=300,lowpass=f=4500,acompressor=threshold=0.1:ratio=6,volume=3dB", "AM 라디오"),
-    FxDef("subbass", "서브 우퍼", "📢", "virtualbass=cutoff=200:strength=2.5", "초저역 강조"),
-    FxDef("normalize", "음량 평준화", "📏", "dynaudnorm=f=200:g=11", "곡마다 볼륨 맞추기"),
+    FxDef("bassboost", "베이스 부스트", "🔊", lambda a: f"bass=g={_fmtn(9 * a)}:f=90:w=0.7", "저음을 강하게"),
+    FxDef("nightcore", "나이트코어", "🌙", lambda a: _rate(1 + 0.25 * a), "빠르고 높게", tempo=1.25),
+    FxDef("vaporwave", "베이퍼웨이브", "🌴", lambda a: _rate(max(0.5, 1 - 0.2 * a)), "느리고 낮게", tempo=0.8),
+    FxDef("daycore", "데이코어(슬로우드)", "🐌",
+          lambda a: _rate(max(0.5, 1 - 0.1 * a)) + f",aecho=0.8:0.8:40|80:{_fmtn(0.25 * a)}|{_fmtn(0.15 * a)}", "살짝 느리게 + 공간감", tempo=0.9),
+    FxDef("8d", "8D 오디오", "🎧", lambda a: f"apulsator=hz={_fmtn(0.08 * max(0.5, a))}:amount={_fmtn(min(1.0, 0.9 * a))}", "소리가 머리 주위를 회전"),
+    FxDef("karaoke", "노래방(보컬 줄이기)", "🎤", lambda a: f"stereotools=mlev={_fmtn(max(0.015625, 1 - 0.96 * min(1.0, a)))}", "가운데 보컬을 줄임"),
+    FxDef("echo", "에코", "🗻", _echo, "메아리"),
+    FxDef("reverb", "리버브(홀)", "⛪", _reverb, "넓은 공간 울림"),
+    FxDef("lofi", "로파이", "📻", lambda a: f"highpass=f={_fmtn(_geo(20, 120, a))},lowpass=f={_fmtn(_geo(16000, 3600, a))},"
+          f"acrusher=bits={_fmtn(max(4, 16 - 4 * a))}:mix={_fmtn(min(1.0, 0.3 * a))}:mode=log:aa=1", "먹먹한 빈티지"),
+    FxDef("telephone", "전화기", "☎️", lambda a: f"highpass=f={_fmtn(_geo(20, 500, a))},lowpass=f={_fmtn(_geo(18000, 3000, a))}", "전화 통화 음질"),
+    FxDef("underwater", "물속", "🌊", lambda a: f"lowpass=f={_fmtn(max(120, _geo(18000, 450, a)))}", "물속에서 듣는 느낌"),
+    FxDef("tremolo", "트레몰로", "〰️", lambda a: f"tremolo=f=6:d={_fmtn(min(1.0, 0.6 * a))}", "볼륨 떨림"),
+    FxDef("vibrato", "비브라토", "🎻", lambda a: f"vibrato=f=6:d={_fmtn(min(1.0, 0.35 * a))}", "음정 떨림"),
+    FxDef("chorus", "코러스", "👥", lambda a: f"chorus=0.6:0.9:50|60:{_fmtn(min(1, 0.4 * a))}|{_fmtn(min(1, 0.32 * a))}:0.25|0.4:2|1.3", "여러 명이 같이"),
+    FxDef("phaser", "페이저", "🌀", lambda a: f"aphaser=in_gain=0.6:out_gain=0.8:delay=3:decay={_fmtn(min(0.99, 0.5 * a))}:speed=0.5", "우주선 소리"),
+    FxDef("flanger", "플랜저", "✈️", lambda a: f"flanger=delay=2:depth={_fmtn(min(10, 4 * a))}:speed=0.35", "제트기 스윕"),
+    FxDef("wide", "스테레오 와이드", "↔️", lambda a: f"extrastereo=m={_fmtn(1 + 1.0 * a)}", "좌우를 넓게"),
+    FxDef("mono", "모노", "⏺️", lambda a: "pan=stereo|c0={0}*c0+{1}*c1|c1={1}*c0+{0}*c1".format(_fmtn(1 - 0.5 * min(1, a)), _fmtn(0.5 * min(1, a))), "좌우 합치기"),
+    FxDef("crystal", "크리스탈", "💎", lambda a: f"crystalizer=i={_fmtn(2 * a)}", "선명하게"),
+    FxDef("distortion", "디스토션", "🔥", lambda a: f"volume={_fmtn(9 * a)}dB,asoftclip=type=atan,volume={_fmtn(-7 * a)}dB", "찌그러진 사운드"),
+    FxDef("radio", "라디오", "📡", lambda a: f"highpass=f={_fmtn(_geo(20, 300, a))},lowpass=f={_fmtn(_geo(16000, 4500, a))},"
+          f"acompressor=threshold={_fmtn(_geo(1, 0.1, min(1, a)))}:ratio={_fmtn(1 + 5 * min(1.5, a))},volume={_fmtn(3 * a)}dB", "AM 라디오"),
+    FxDef("subbass", "서브 우퍼", "📢", lambda a: f"virtualbass=cutoff=200:strength={_fmtn(min(3.0, 2.5 * a))}", "초저역 강조"),
+    FxDef("normalize", "음량 평준화", "📏", lambda a: f"dynaudnorm=f=200:g={_fmtn(max(3, round(11 * a) | 1))}", "곡마다 볼륨 맞추기"),
 ]
 FX: dict[str, FxDef] = {f.key: f for f in _FX_LIST}
 
@@ -137,6 +170,7 @@ class EffectState:
     bass: float = 0.0       # dB
     treble: float = 0.0     # dB
     custom: str = ""        # 사용자 정의 필터 체인
+    amount: dict[str, float] = field(default_factory=dict)   # 이펙트별 세기 (없으면 1 = 기본)
 
     # ---- 직렬화 ----
     def to_dict(self) -> dict:
@@ -153,7 +187,19 @@ class EffectState:
         st.bass = float(d.get("bass", 0.0))
         st.treble = float(d.get("treble", 0.0))
         st.custom = str(d.get("custom", ""))
+        am = d.get("amount") or {}
+        st.amount = {k: max(0.0, min(2.0, float(v))) for k, v in am.items() if k in FX and abs(float(v) - 1.0) > 1e-3}
         return st
+
+    def amt(self, key: str) -> float:
+        return self.amount.get(key, 1.0)
+
+    def set_amount(self, key: str, a: float) -> None:
+        a = max(0.0, min(2.0, float(a)))
+        if abs(a - 1.0) < 1e-3:
+            self.amount.pop(key, None)
+        else:
+            self.amount[key] = a
 
     def copy(self) -> "EffectState":
         return EffectState.from_dict(self.to_dict())
@@ -170,7 +216,7 @@ class EffectState:
         """원곡 대비 재생 속도 배율 (진행바/탐색 계산용)."""
         t = self.speed
         for k in self.active:
-            t *= FX[k].tempo
+            t *= FX[k].tempo_at(self.amt(k))
         return t
 
     def toggle(self, key: str) -> bool:
@@ -197,8 +243,8 @@ class EffectState:
         parts: list[str] = []
         # 1) 속도/피치 계열 먼저
         for k in self.active:
-            if FX[k].tempo != 1.0:
-                parts.append(FX[k].chain)
+            if FX[k].tempo != 1.0 and self.amt(k) > 1e-3:
+                parts.append(FX[k].make(self.amt(k)))
         if abs(self.pitch) > 1e-3:
             r = 2 ** (self.pitch / 12)
             parts.append(_rate(r))
@@ -214,8 +260,8 @@ class EffectState:
                 parts.append(f"equalizer=f={f}:t=o:w=1:g={g:g}")
         # 3) 이펙트
         for k in self.active:
-            if FX[k].tempo == 1.0:
-                parts.append(FX[k].chain)
+            if FX[k].tempo == 1.0 and self.amt(k) > 1e-3:
+                parts.append(FX[k].make(self.amt(k)))
         # 4) 사용자 정의
         if self.custom:
             parts.append(self.custom)
@@ -224,7 +270,7 @@ class EffectState:
         return ",".join(parts)
 
     def describe(self) -> str:
-        bits = [f"{FX[k].emoji} {FX[k].label}" for k in self.active]
+        bits = [f"{FX[k].emoji} {FX[k].label}" + (f" {round(self.amt(k) * 100)}%" if k in self.amount else "") for k in self.active]
         if abs(self.speed - 1) > 1e-3:
             bits.append(f"⏩ 속도 {self.speed:.2f}x")
         if abs(self.pitch) > 1e-3:

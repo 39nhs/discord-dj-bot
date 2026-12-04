@@ -28,7 +28,9 @@
   const dragging = new Set(); // 사용자가 지금 만지고 있는 슬라이더
   const KEYS = "1234567890qwertyuiopasdfghjklzxcvbnm".split("");
   const LP_KEYS = "1234qwerasdfzxcv".split("");   // 4x4 런치패드 배치
-  const keysFor = () => (tab === "lp" ? LP_KEYS : KEYS);
+  const LP_KEYS32 = "12345678qwertyuiasdfghjkzxcvbnm,".split("");   // 8x4 배치
+  const lpBig = () => $$("#padGrid .pad:not(.add)").length > 16;
+  const keysFor = () => (tab === "lp" ? (lpBig() ? LP_KEYS32 : LP_KEYS) : KEYS);
 
   // ------------------------------------------------------------------ 연결
   function connect() {
@@ -171,8 +173,16 @@
       vinyl.style.animationDuration = (1.8 / Math.max(0.3, p.tempo || 1)).toFixed(2) + "s";
       $("#playBtn").textContent = p.paused ? "▶" : "⏸";
     }
-    // 태그: 소스 + 켜진 이펙트
+    // 태그: 반복 상태(잘 보이게) + 소스 + 켜진 이펙트
     const tags = [];
+    if (p && t) {
+      if (p.ab) tags.push(`<span class="tag rep">🔁 구간 반복 ${fmt(p.ab[0])}~${fmt(p.ab[1])}</span>`);
+      if (p.repeat === "track") tags.push(`<span class="tag rep">🔂 한 곡 반복</span>`);
+      else if (p.repeat === "queue") tags.push(`<span class="tag rep">🔁 전체 반복</span>`);
+    }
+    if (p?.beat?.rec) tags.push(`<span class="tag rep rec">⏺ 비트 녹음 중</span>`);
+    else if (p?.beat?.play) tags.push(`<span class="tag rep">🥁 비트 반복 중 · ${p.beat.bars}마디 · 패드 ${p.beat.n}개</span>`);
+    for (const [i, d] of (p?.dj?.decks || []).entries()) if (d?.loop?.on) tags.push(`<span class="tag rep">🔁 DJ 루프 ${"AB"[i] || ""} ${d.loop.beats}박${d.loop.slip ? " (롤)" : ""}</span>`);
     if (t) tags.push(`<span class="tag">${t.source === "spotify" ? "Spotify→YouTube" : esc(t.source)}</span>`);
     if (p) {
       const e = p.effects;
@@ -226,9 +236,12 @@
     const p = S?.player;
     if (posBase == null || !p?.current) return null;
     if (p.paused || p.loading) return posBase;
-    return posBase + ((performance.now() - posAt) / 1000) * (p.tempo || 1);
+    let pos = posBase + ((performance.now() - posAt) / 1000) * (p.tempo || 1);
+    const ab = p.ab;
+    if (ab && posBase <= ab[1] + 0.3 && pos > ab[1]) pos = ab[0] + ((pos - ab[1]) % (ab[1] - ab[0]));
+    return pos;
   }
-  let seekDrag = null;
+  let seekDrag = null, abA = null;   // abA: 구간 반복 시작점 (끝점 누르기 전)
   function tick() {
     const p = S?.player, t = p?.current;
     const dur = t?.duration;
@@ -237,6 +250,11 @@
     const pct = pos != null && dur ? (pos / dur) * 100 : 0;
     $("#progFill").style.width = pct + "%";
     $("#progKnob").style.left = pct + "%";
+    const abEl = $("#progAB"), ab = p?.ab;
+    abEl.hidden = !(ab && dur);
+    if (ab && dur) { abEl.style.left = (ab[0] / dur) * 100 + "%"; abEl.style.width = ((ab[1] - ab[0]) / dur) * 100 + "%"; }
+    if (abA != null && dur && !ab) { abEl.hidden = false; abEl.classList.add("half"); abEl.style.left = (abA / dur) * 100 + "%"; abEl.style.width = Math.max(0, ((pos ?? abA) - abA) / dur) * 100 + "%"; }
+    else abEl.classList.remove("half");
     $("#tCur").textContent = t ? fmt(pos ?? 0) : "0:00";
     $("#tDur").textContent = t ? fmt(dur) : "0:00";
     requestAnimationFrame(tick);
@@ -277,8 +295,9 @@
     if (tab === "lp") {
       const k = catalog.kits?.find((x) => x.key === kit);
       if (!k) return [];
+      const cols = k.pads.length > 16 ? 8 : 4;   // 줄마다 색을 달리 (드럼 / 베이스 / 코드 줄이 한눈에)
       return k.pads.map((label, i) => ({ kind: "lp", key: String(i), emoji: "", label,
-        hue: (k.hue + Math.floor(i / 4) * 22 + (i % 4) * 6) % 360, on: false }));
+        hue: (k.hue + Math.floor(i / cols) * 34 + (i % cols) * 4) % 360, on: false }));
     }
     if (tab === "scene") {
       const hueOf = Object.fromEntries((catalog.genres || []).map((g) => [g.key, g.hue]));
@@ -301,7 +320,9 @@
   function renderPads() {
     const grid = $("#padGrid");
     const isDJ = tab === "dj";
-    grid.hidden = isDJ;
+    grid.hidden = isDJ || tab === "keys";
+    $("#keysPanel").hidden = tab !== "keys";
+    if (tab === "keys") renderKeys();
     $("#djDeck").hidden = !isDJ;
     $(".layout").classList.toggle("dj-mode", isDJ);   // PC: DJ 탭일 땐 가운데 칸을 넓게
     $("#sizeSeg").style.display = isDJ ? "none" : "";
@@ -310,8 +331,8 @@
     const sig = tab + "|" + kit + "|" + genre + "|" + mode + "|" + items.map((x) => x.key + ":" + x.label).join("|");
     if (grid.dataset.sig !== sig) {
       grid.dataset.sig = sig;
-      grid.className = "pad-grid size-" + size + (tab === "lp" ? " lp" : "");
-      const KEYS = keysFor();
+      grid.className = "pad-grid size-" + size + (tab === "lp" ? " lp" + (items.length > 16 ? " n32" : "") : "");
+      const KEYS = tab === "lp" ? (items.length > 16 ? LP_KEYS32 : LP_KEYS) : keysFor();
       grid.innerHTML = "";
       if (!items.length) {
         grid.innerHTML = `<p class="empty">${tab === "sfx" ? "봇을 켜고 서버를 고르면 효과음 패드가 나와요." : "아직 없어요."}</p>`;
@@ -325,6 +346,7 @@
         if (it.title) b.title = it.title;
         const k = it.kind !== "add" && KEYS[i] ? `<span class="key">${KEYS[i].toUpperCase()}</span>` : "";
         b.innerHTML = `${k}${it.emoji ? `<span class="emo">${esc(it.emoji)}</span>` : ""}<span class="lbl">${esc(it.label)}</span>` +
+          (it.kind === "fx" ? `<span class="amtv"></span><span class="amtbar"></span>` : "") +
           (it.del ? `<span class="x" data-del="${esc(it.key)}" title="삭제">✕</span>` : "");
         grid.append(b);
       });
@@ -334,9 +356,15 @@
     $$(".pad", grid).forEach((b) => {
       const it = items.find((x) => x.key === b.dataset.key);
       if (!it) return;
-      if (b.dataset.kind === "fx") b.classList.toggle("on", it.on || held.has(it.key));
+      if (b.dataset.kind === "fx") {
+        b.classList.toggle("on", it.on || held.has(it.key));
+        const a = S?.player?.effects?.amount?.[it.key] ?? 1;
+        b.style.setProperty("--amt", Math.min(1, a / 2));
+        const v = $(".amtv", b); if (v) v.textContent = Math.abs(a - 1) < 1e-3 ? "" : Math.round(a * 100) + "%";
+      }
       if (b.dataset.kind === "scene") b.classList.toggle("on", it.on);
     });
+    renderFxAmt();
     $$("#tabsBar button, .tabs button").forEach((t) => t.classList.toggle("on", t.dataset.tab === tab));
     $$("#modeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.mode === mode));
     $$("#sizeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.size === size));
@@ -344,7 +372,9 @@
     $("#padHint").innerHTML = isDJ
       ? `데크 A: <kbd>Z</kbd> CUE · <kbd>X</kbd> 재생 · <kbd>C</kbd> SYNC · <kbd>1</kbd>~<kbd>4</kbd> 핫큐 &nbsp;|&nbsp; 데크 B: <kbd>M</kbd> CUE · <kbd>,</kbd> 재생 · <kbd>.</kbd> SYNC · <kbd>7</kbd>~<kbd>0</kbd> 핫큐 &nbsp;|&nbsp; <kbd>←</kbd><kbd>→</kbd> 크로스페이더 · <kbd>T</kbd> 탭 · <kbd>Shift</kbd>+핫큐 = 지우기 · 노브는 끌기/휠, 더블클릭 = 처음 값 · 🎹 MIDI 매핑으로 컨트롤러도 연결돼요`
       : tab === "lp"
-      ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · <kbd>\`</kbd> 비트 녹음 · 녹음 중에 친 패드는 박자에 맞춰 계속 반복돼요`
+      ? `키보드 <kbd>1</kbd>~<kbd>8</kbd> / <kbd>Q</kbd>~<kbd>I</kbd> / <kbd>A</kbd>~<kbd>K</kbd> / <kbd>Z</kbd>~<kbd>,</kbd> 로 패드를 쳐요 (4×4 키트는 왼쪽 네 줄) · <kbd>\`</kbd> 비트 녹음 · 녹음 중에 친 패드는 박자에 맞춰 계속 반복돼요`
+      : tab === "keys"
+      ? `건반을 누르고 있는 동안 소리가 이어져요 · 키보드 <kbd>A</kbd><kbd>W</kbd><kbd>S</kbd><kbd>E</kbd><kbd>D</kbd><kbd>F</kbd><kbd>T</kbd><kbd>G</kbd>… 가 피아노 건반 (<kbd>A</kbd> = 도) · <kbd>Z</kbd>/<kbd>X</kbd> 옥타브 · <kbd>Shift</kbd> 서스테인 · 🎹 MIDI 키보드를 꽂으면 그대로 연주돼요 (세기·페달 포함)`
       : tab === "scene"
       ? `씬을 누르면 켜지고, <b>불 들어온 씬을 한 번 더 누르면 꺼져서</b> 씬 전 소리로 돌아가요 · 다른 씬을 누르면 바로 바뀌어요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
@@ -431,6 +461,161 @@
     const b = ev.target.closest("[data-kit]"); if (!b) return;
     kit = b.dataset.kit; store.set("kit", kit); warmKit(); renderPads();
   });
+  // ------------------------------------------------------------------ 건반 (가상악기)
+  const PC_KEYS = "awsedftgyhujkolp;'";        // A = 도, W = 도#, S = 레 … (DAW 표준 배치)
+  let kInst = store.get("inst", "piano"), kOct = +store.get("oct", 4), pedal = false, kSynced = false;
+  const noteSrc = new Map();                    // 음 → 누르고 있는 손(포인터·키보드·MIDI)
+  const pcHeld = new Map();
+  const pianoOcts = () => (window.innerWidth < 640 ? 2 : window.innerWidth < 1100 ? 3 : 4);
+  function buildPiano() {
+    const el = $("#piano"), n = pianoOcts(), base = 12 * (kOct + 1);
+    const sig = n + "|" + kOct;
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+    const whites = [], blacks = [];
+    for (let i = 0; i <= n * 12; i++) {
+      const nn = base + i, pc = i % 12, black = [1, 3, 6, 8, 10].includes(pc);
+      const lbl = pc === 0 ? `C${Math.floor(nn / 12) - 1}` : "";
+      const pk = i < PC_KEYS.length ? PC_KEYS[i].toUpperCase() : "";
+      if (black) blacks.push({ nn, after: whites.length, pk });
+      else whites.push(`<div class="wk" data-n="${nn}"><span class="pk">${pk}</span><span class="nl">${lbl}</span></div>`);
+    }
+    const W = whites.length;
+    el.innerHTML = whites.join("") + blacks.map((b) =>
+      `<div class="bk" data-n="${b.nn}" style="left:calc(${b.after} * 100% / ${W} - 100% / ${W} * .3); width:calc(100% / ${W} * .6)"><span class="pk">${b.pk}</span></div>`).join("");
+    $("#kpOct").textContent = "C" + kOct;
+    paintKeys();
+  }
+  function paintKeys() { $$("#piano [data-n]").forEach((k) => k.classList.toggle("down", noteSrc.has(+k.dataset.n))); }
+  function noteDown(n, v, src) {
+    const hands = noteSrc.get(n) || new Set();
+    if (hands.has(src)) return;
+    hands.add(src); noteSrc.set(n, hands);
+    send("note", { n, on: 1, v: Math.round(v), inst: kInst });
+    const k = $(`#piano [data-n="${n}"]`); if (k) k.classList.add("down");
+  }
+  function noteUp(n, src) {
+    const hands = noteSrc.get(n); if (!hands || !hands.has(src)) return;
+    hands.delete(src);
+    if (hands.size) return;
+    noteSrc.delete(n);
+    send("note", { n, on: 0 });
+    const k = $(`#piano [data-n="${n}"]`); if (k) k.classList.remove("down");
+  }
+  function allNotesUp() {
+    for (const n of [...noteSrc.keys()]) { noteSrc.delete(n); send("note", { n, on: 0 }); }
+    pcHeld.clear(); paintKeys(); if (pedal) setPedal(false);
+  }
+  function setPedal(on) { if (pedal === on) return; pedal = on; $("#kpPedal").classList.toggle("on", on); send("keys_set", { pedal: on }); }
+  function setOct(o) { kOct = Math.max(0, Math.min(7, o)); store.set("oct", kOct); buildPiano(); }
+  function pianoKey(ev, down) {
+    if (ev.key === "Shift") { setPedal(down); return; }
+    const k = ev.key.toLowerCase();
+    if (down && !ev.repeat && (k === "z" || k === "x")) { ev.preventDefault(); setOct(kOct + (k === "x" ? 1 : -1)); return; }
+    const i = PC_KEYS.indexOf(k);
+    if (i < 0) return;
+    ev.preventDefault();
+    if (down) { if (ev.repeat || pcHeld.has(k)) return; const n = 12 * (kOct + 1) + i; pcHeld.set(k, n); noteDown(n, 100, "pc:" + k); }
+    else { const n = pcHeld.get(k); if (n == null) return; pcHeld.delete(k); noteUp(n, "pc:" + k); }
+  }
+  function renderKeys() {
+    const box = $("#kpInsts"), list = catalog.instruments || [];
+    const sig = kInst + "|" + list.length;
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig;
+      box.innerHTML = list.map((i) => `<button type="button" class="chip${i.key === kInst ? " on" : ""}" style="--h:${i.hue}" data-inst="${esc(i.key)}">${esc(i.emoji)} ${esc(i.label)}</button>`).join("");
+    }
+    const ks = S?.player?.keys;
+    if (ks) {
+      const vol = $("#kpVol");
+      if (document.activeElement !== vol) { vol.value = ks.vol; $("#kpVolV").textContent = ks.vol; }
+      if (!kSynced && ks.inst !== kInst) send("keys_set", { inst: kInst });   // 이 화면에서 고른 악기로 맞춤
+      kSynced = true;
+      if (ks.pedal !== pedal) { pedal = ks.pedal; $("#kpPedal").classList.toggle("on", pedal); }
+    }
+    buildPiano();
+  }
+  (() => {
+    const el = $("#piano"), ptr = new Map();
+    const at = (x, y) => { const k = document.elementFromPoint(x, y)?.closest?.("#piano [data-n]"); return k ? +k.dataset.n : null; };
+    const vel = (ev, n) => {   // 건반 아래쪽을 누를수록 세게
+      const k = $(`#piano [data-n="${n}"]`); if (!k) return 100;
+      const r = k.getBoundingClientRect(); return 45 + 82 * Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height));
+    };
+    el.addEventListener("pointerdown", (ev) => {
+      const n = at(ev.clientX, ev.clientY); if (n == null) return;
+      ev.preventDefault(); try { el.setPointerCapture(ev.pointerId); } catch {}
+      ptr.set(ev.pointerId, n); noteDown(n, vel(ev, n), "p" + ev.pointerId);
+    });
+    el.addEventListener("pointermove", (ev) => {   // 누른 채로 미끄러지면 글리산도
+      if (!ptr.has(ev.pointerId)) return;
+      const n = at(ev.clientX, ev.clientY), old = ptr.get(ev.pointerId);
+      if (n == null || n === old) return;
+      noteUp(old, "p" + ev.pointerId); ptr.set(ev.pointerId, n); noteDown(n, vel(ev, n), "p" + ev.pointerId);
+    });
+    const up = (ev) => { const n = ptr.get(ev.pointerId); if (n == null) return; ptr.delete(ev.pointerId); noteUp(n, "p" + ev.pointerId); };
+    el.addEventListener("pointerup", up); el.addEventListener("pointercancel", up); el.addEventListener("lostpointercapture", up);
+    el.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    $("#kpInsts").addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-inst]"); if (!b) return;
+      kInst = b.dataset.inst; store.set("inst", kInst); send("keys_set", { inst: kInst }); renderKeys();
+    });
+    $("#kpOctDn").addEventListener("click", () => setOct(kOct - 1));
+    $("#kpOctUp").addEventListener("click", () => setOct(kOct + 1));
+    $("#kpPedal").addEventListener("click", () => setPedal(!pedal));
+    $("#kpPanic").addEventListener("click", () => { allNotesUp(); send("keys_set", { panic: true }); });
+    $("#kpVol").addEventListener("input", (ev) => { $("#kpVolV").textContent = ev.target.value; });
+    $("#kpVol").addEventListener("change", (ev) => send("keys_set", { vol: +ev.target.value }));
+    window.addEventListener("resize", () => { if (tab === "keys") buildPiano(); });
+    window.addEventListener("blur", () => { if (noteSrc.size) allNotesUp(); });
+  })();
+
+  // ---- 이펙트 세기 (켜진 이펙트마다 슬라이더 · 패드 위에서 마우스 휠로도 조절)
+  let amtT = null;
+  function sendAmt(key, pct, enable) {
+    clearTimeout(amtT);
+    amtT = setTimeout(() => send("fx_amount", { key, amount: pct, enable }), 120);
+  }
+  function renderFxAmt() {
+    const box = $("#fxAmt"), eff = S?.player?.effects;
+    box.hidden = tab !== "fx" || !eff?.active?.length;
+    if (box.hidden) return;
+    const sig = eff.active.join(",");
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig;
+      const fx = Object.fromEntries(catalog.fx.map((f) => [f.key, f]));
+      box.innerHTML = `<div class="fa-title">🎚️ 켜진 이펙트 세기 <small>100% = 기본 · 0%면 꺼진 것과 같아요 · 패드 위에서 마우스 휠로도 조절</small></div>` +
+        eff.active.map((k) => `<label class="fa-row" data-k="${esc(k)}"><span class="fa-name">${esc(fx[k]?.emoji || "")} ${esc(fx[k]?.label || k)}</span>
+          <input type="range" min="0" max="200" step="5" value="100"><b>100%</b>
+          <button type="button" class="mini" data-reset title="기본(100%)으로">↺</button></label>`).join("");
+    }
+    $$(".fa-row", box).forEach((r) => {
+      const inp = $("input", r), a = Math.round((eff.amount?.[r.dataset.k] ?? 1) * 100);
+      if (document.activeElement !== inp && !inp._drag) { inp.value = a; $("b", r).textContent = a + "%"; }
+    });
+  }
+  (() => {
+    const box = $("#fxAmt");
+    box.addEventListener("input", (ev) => {
+      const r = ev.target.closest(".fa-row"); if (!r || ev.target.type !== "range") return;
+      ev.target._drag = true; $("b", r).textContent = ev.target.value + "%"; sendAmt(r.dataset.k, +ev.target.value, false);
+    });
+    box.addEventListener("change", (ev) => { ev.target._drag = false; });
+    box.addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-reset]"); if (!b) return;
+      ev.preventDefault(); const r = b.closest(".fa-row"); send("fx_amount", { key: r.dataset.k, amount: 100, enable: false });
+    });
+    $("#padGrid").addEventListener("wheel", (ev) => {
+      const b = ev.target.closest('.pad[data-kind="fx"]'); if (!b) return;
+      ev.preventDefault();
+      const cur = Math.round((S?.player?.effects?.amount?.[b.dataset.key] ?? 1) * 100);
+      const nv = Math.max(0, Math.min(200, cur + (ev.deltaY < 0 ? 10 : -10)));
+      if (S?.player?.effects) { S.player.effects.amount = { ...(S.player.effects.amount || {}), [b.dataset.key]: nv / 100 }; renderPads(); }
+      sendAmt(b.dataset.key, nv, true);
+      toast(`${$(".lbl", b)?.textContent || ""} 세기 ${nv}%`);
+    }, { passive: false });
+  })();
+
   function flash(b) { b.classList.remove("flash"); void b.offsetWidth; b.classList.add("flash"); }
 
   function padDown(b) {
@@ -485,6 +670,7 @@
     if (ev.code === "Space") { ev.preventDefault(); if (!ev.repeat) send("toggle_pause"); return; }
     if (tab === "dj") { djKey(ev, true); return; }
     if (tab === "lp" && ev.code === "Backquote") { ev.preventDefault(); if (!ev.repeat) send("beat_rec"); return; }
+    if (tab === "keys") { pianoKey(ev, true); return; }
     const i = keysFor().indexOf(ev.key.toLowerCase());
     if (i < 0) return;
     const b = $$("#padGrid .pad:not(.add)")[i];
@@ -497,6 +683,7 @@
   });
   window.addEventListener("keyup", (ev) => {
     if (tab === "dj") djKey(ev, false);
+    if (tab === "keys" || pcHeld.size) pianoKey(ev, false);
     const b = keyHeld.get(ev.key.toLowerCase());
     if (!b) return;
     keyHeld.delete(ev.key.toLowerCase());
@@ -504,7 +691,7 @@
   });
   window.addEventListener("blur", () => { for (const b of keyHeld.values()) padUp(b); keyHeld.clear(); });
 
-  $$(".tabs button").forEach((b) => b.addEventListener("click", () => { tab = b.dataset.tab; store.set("tab", tab);
+  $$(".tabs button").forEach((b) => b.addEventListener("click", () => { if (tab === "keys" && b.dataset.tab !== "keys") allNotesUp(); tab = b.dataset.tab; store.set("tab", tab);
     if (tab === "lp") warmKit();
     renderPads(); renderBeat(S?.player?.beat || null); }));
   $$("#modeSeg button").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; store.set("mode", mode); renderPads();
@@ -685,6 +872,24 @@
     send(op);
   });
   $("#repeatBtn").addEventListener("click", () => send("repeat"));
+  // 구간 반복 (A-B)
+  function renderAB() {
+    const ab = S?.player?.ab, t = S?.player?.current;
+    $("#abOff").hidden = !ab && abA == null;
+    $("#abA").classList.toggle("on", abA != null || !!ab);
+    $("#abB").classList.toggle("on", !!ab);
+    $("#abInfo").textContent = ab ? `🔁 ${fmt(ab[0])} ~ ${fmt(ab[1])} 반복 중` : abA != null ? `시작점 ${fmt(abA)} · 이제 🅱 끝점을 누르세요` : t?.live ? "라이브는 구간 반복이 안 돼요" : "구간 반복: 🅰 · 🅱 를 차례로 누르세요";
+    $("#abBar").classList.toggle("active", !!ab);
+  }
+  $("#abA").addEventListener("click", () => { const pos = curPos(); if (pos == null) return toast("재생 중인 곡이 없어요.", "error"); abA = pos; if (S?.player?.ab) send("ab", { clear: true }); renderAB(); });
+  $("#abB").addEventListener("click", () => {
+    const pos = curPos(); if (pos == null) return toast("재생 중인 곡이 없어요.", "error");
+    const a = abA ?? Math.max(0, pos - 8);
+    if (pos - a < 0.5) return toast("끝점은 시작점보다 뒤여야 해요.", "error");
+    send("ab", { a, b: pos }); abA = null; renderAB();
+  });
+  $("#abOff").addEventListener("click", () => { abA = null; send("ab", { clear: true }); renderAB(); });
+  setInterval(renderAB, 300);
   $("#autoBtn").addEventListener("click", () => send("autoplay", { on: !S?.player?.autoplay }));
   $("#guildSel").addEventListener("change", (ev) => send("select", { guild: ev.target.value }));
   $("#botPower").addEventListener("click", () => {
@@ -1365,6 +1570,11 @@
       const i = note - 36, row = Math.floor(i / 4), col = i % 4;
       return (3 - row) * 4 + col;
     }
+    if (note >= 36 && note <= 67 && count > 16) {   // 런치패드 드럼 모드: 왼쪽 4x4 = 36~51, 오른쪽 4x4 = 52~67
+      const i = note - 36, half = Math.floor(i / 16), j = i % 16, row = Math.floor(j / 4), col = j % 4;
+      const idx = (3 - row) * 8 + half * 4 + col;
+      return idx < count ? idx : idx % count;
+    }
     return ((note % count) + count) % count;
   }
   const midiHeld = new Map();
@@ -1387,6 +1597,11 @@
     const m = parseMidi(ev.data); if (!m) return;
     midi.lastCh.set(`${m.t}:${m.num}`, m.ch);
     if (midi.learn) { learnFrom(m); return; }
+    if (tab === "keys" && (m.t === "n" || (m.t === "c" && m.num === 64))) {   // 건반 탭: MIDI 키보드 = 가상악기
+      if (m.t === "c") setPedal(m.v >= 64); else if (m.on) noteDown(m.num, m.v, "midi"); else noteUp(m.num, "midi");
+      setMon(m.t === "c" ? `서스테인 페달 ${m.v >= 64 ? "밟음" : "뗌"}` : `노트 ${m.num} ${m.on ? "누름 · 세기 " + m.v : "뗌"} → 건반`);
+      return;
+    }
     const [k, b] = lookup(m);
     const act = b && actById(b.a);
     setMon(`${m.t === "n" ? `노트 ${m.num} ${m.on ? "누름" : "뗌"}` : m.t === "c" ? `CC ${m.num} = ${m.v}` : `피치벤드 ${Math.round(m.v)}`} · ch ${m.ch + 1}` +

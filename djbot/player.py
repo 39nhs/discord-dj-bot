@@ -19,6 +19,7 @@ import discord
 from . import deck
 from .audio import FRAME_SEC, Mixer, PCMStream
 from .beat import BeatLooper
+from .instrument import Keyboard
 from .effects import BUILTIN_SCENES, EffectState
 from .launchpad import BufferStream, PadBank
 from .sources import ResolveError, Resolver, Track
@@ -107,6 +108,8 @@ class GuildPlayer:
         self.current: Track | None = None
         self.loading = False
         self.repeat = "off"  # off | track | queue
+        self.ab: tuple[float, float] | None = None   # 구간 반복 (시작, 끝 초)
+        self._ab_task: asyncio.Task | None = None
         self.autoplay: bool = bool(self.store.setting(guild.id, "autoplay", False))
         self.effects = EffectState()
 
@@ -115,6 +118,7 @@ class GuildPlayer:
         self._pre_scene: dict | None = None   # 씬을 켜기 전 소리 (같은 씬을 다시 누르면 여기로 돌아감)
         self.beat = BeatLooper()
         self.mixer.beat = self.beat
+        self.keys = Keyboard()   # 가상악기 (웹 건반 / MIDI 키보드)
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
@@ -495,8 +499,10 @@ class GuildPlayer:
             return True
         return False
 
-    async def seek(self, sec: float) -> None:
+    async def seek(self, sec: float, keep_ab: bool = False) -> None:
         cur = self.current
+        if not keep_ab and self.ab and not (self.ab[0] - 0.5 <= sec <= self.ab[1]):
+            self.ab = None       # 구간 밖으로 탐색하면 구간 반복 해제
         if cur is None:
             raise ValueError("재생 중인 곡이 없어요.")
         if cur.is_live:
@@ -509,6 +515,45 @@ class GuildPlayer:
         await self.resolver.ensure_stream(cur)
         self.mixer.swap(self._make_stream(cur, sec), 0.12, align=False)
         self._ensure_playing()
+
+    # ---- 구간 반복 (A-B) ----
+    def set_ab(self, a: float | None, b: float | None) -> tuple[float, float] | None:
+        cur = self.current
+        if cur is None or cur.is_live or a is None or b is None:
+            self.ab = None
+            return None
+        dur = cur.duration or 1e9
+        a, b = max(0.0, min(a, b)), min(max(a, b), dur - 0.05)
+        if b - a < 0.5:
+            raise ValueError("구간이 너무 짧아요 (0.5초 이상).")
+        self.ab = (a, b)
+        self._ab_track = cur
+        if self._ab_task is None or self._ab_task.done():
+            self._ab_task = asyncio.create_task(self._ab_loop())
+        if self.position() > b + 0.3:
+            asyncio.create_task(self.seek(a, keep_ab=True))
+        return self.ab
+
+    async def _ab_loop(self) -> None:
+        """끝점 1.5초 전에 시작점부터의 소리를 미리 준비해 두고, 끝점에 닿는 순간 갈아 끼운다."""
+        while self.ab is not None:
+            await asyncio.sleep(0.1)
+            cur, ab = self.current, self.ab
+            if ab is None:
+                break
+            if cur is None or cur is not getattr(self, "_ab_track", None):
+                self.ab = None       # 곡이 바뀌면 구간 반복 끝
+                break
+            a, b = ab
+            pos = self.position()
+            m = self.mixer
+            if m.pending is not None or self.loading or not cur.stream_url:
+                continue
+            if pos > b + 0.6:        # 끝점을 그냥 지나쳤으면 (탐색 등) 시작점으로
+                await self.seek(a, keep_ab=True)
+            elif pos >= b - 1.5:
+                m.swap(self._make_stream(cur, a), 0.03, at=b)
+        self._ab_task = None
 
     def shuffle(self) -> None:
         random.shuffle(self.queue)
@@ -1235,6 +1280,23 @@ class GuildPlayer:
         self.beat.record_hit(data)
         self.last_pad = time.time()
         self._ensure_playing()
+
+    # ---- 가상악기 ----
+    def note_on(self, note: int, vel: int, inst: str | None = None) -> None:
+        v = self.keys.note_on(note, vel, inst)
+        if v is None:
+            return
+        self.mixer.play_sfx(v)
+        self.mixer.keep_awake(90)
+        self.last_pad = time.time()
+        self._ensure_playing()
+
+    def note_off(self, note: int) -> None:
+        self.keys.note_off(note)
+
+    def keys_state(self) -> dict:
+        k = self.keys
+        return {"inst": k.inst, "pedal": k.pedal, "held": sorted(k.held), "vol": round(k.gain * 100)}
 
     def pad_ready(self) -> None:
         """런치패드 화면을 열면 미리 송출을 켜 둔다 → 첫 패드부터 바로 나옴."""

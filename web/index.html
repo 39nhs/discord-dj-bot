@@ -53,7 +53,7 @@
     </div>
 
     <div class="progress" id="progress" role="slider" aria-label="재생 위치" tabindex="0">
-      <div class="bar"><div class="fill" id="progFill"></div><div class="knob" id="progKnob"></div></div>
+      <div class="bar"><div class="ab" id="progAB" hidden></div><div class="fill" id="progFill"></div><div class="knob" id="progKnob"></div></div>
       <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
     </div>
 
@@ -62,6 +62,12 @@
       <button class="tbtn big" id="playBtn" data-op="toggle_pause" title="재생/일시정지 (Space)">▶</button>
       <button class="tbtn" data-op="skip" title="다음 곡">⏭</button>
       <button class="tbtn" data-op="stop" title="정지">⏹</button>
+    </div>
+    <div class="abbar" id="abBar">
+      <button type="button" class="btn small" id="abA" title="지금 위치를 구간 반복 시작점으로">🅰 시작점</button>
+      <button type="button" class="btn small" id="abB" title="지금 위치를 끝점으로 → 바로 구간 반복 (시작점이 없으면 8초 전부터)">🅱 끝점</button>
+      <button type="button" class="btn small" id="abOff" title="구간 반복 끄기" hidden>✕ 구간 반복 끄기</button>
+      <span class="abinfo" id="abInfo">구간 반복: 🅰 · 🅱 를 차례로 누르세요</span>
     </div>
 
     <div class="faders">
@@ -94,6 +100,7 @@
         <button role="tab" data-tab="dj">🎛️ DJ</button>
         <button role="tab" data-tab="fx" class="on">이펙트</button>
         <button role="tab" data-tab="lp">런치패드</button>
+        <button role="tab" data-tab="keys">건반</button>
         <button role="tab" data-tab="scene">씬</button>
         <button role="tab" data-tab="sfx">효과음</button>
         <button role="tab" data-tab="preset">내 프리셋</button>
@@ -129,7 +136,18 @@
       </div>
       <div class="bb-steps" id="bbSteps"></div>
     </div>
+    <div id="keysPanel" class="keys-panel" hidden>
+      <div class="kp-insts" id="kpInsts"></div>
+      <div class="kp-row">
+        <span class="seg" title="옥타브 (키보드 Z / X)"><button type="button" id="kpOctDn">◀ 옥타브</button><b id="kpOct">C4</b><button type="button" id="kpOctUp">옥타브 ▶</button></span>
+        <label class="bb-f" title="악기 소리 크기">크기 <input type="range" id="kpVol" min="0" max="200" step="5" value="100"> <b id="kpVolV">100</b></label>
+        <button type="button" class="btn ghost" id="kpPedal" title="누르면 건반에서 손을 떼도 소리가 이어져요 (MIDI 서스테인 페달도 돼요 · 키보드 Shift)">🦶 서스테인</button>
+        <button type="button" class="btn ghost" id="kpPanic" title="울리고 있는 소리 모두 끄기">🔇 모두 끄기</button>
+      </div>
+      <div class="piano" id="piano"></div>
+    </div>
     <div id="padGrid" class="pad-grid size-m"></div>
+    <div id="fxAmt" class="fx-amt" hidden></div>
     <div id="djDeck" class="djdeck" hidden>
       <div class="dj-waves" id="djWaves">
         <div class="wv-row" data-deck="0"><span class="wv-id">A</span><canvas id="wv0"></canvas></div>

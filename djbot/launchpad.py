@@ -1,8 +1,9 @@
-"""런치패드: 4x4 패드 키트 (드럼/베이스/코드/효과음).
+"""런치패드: 4x4(16칸) 또는 8x4(32칸) 패드 키트 (드럼/베이스/코드/효과음).
 
 소리는 FFmpeg aevalsrc 수식으로 직접 합성하고, 한 번 렌더링한 PCM을 메모리에 보관해
 패드를 누르는 순간 바로(FFmpeg 실행 없이) 믹서에 얹는다.
-sfx/launchpad/<키트이름>/ 폴더에 wav/mp3를 넣으면 나만의 키트가 생긴다 (이름순 최대 16개).
+코드 패드는 가상악기(instrument.py)로 화음을 렌더링한다.
+sfx/launchpad/<키트이름>/ 폴더에 wav/mp3를 넣으면 나만의 키트가 생긴다 (이름순 최대 32개).
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 
 SR = 48000
 MAX_SEC = 8.0
+MAX_PADS = 32
 AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".opus", ".aiff", ".aif"}
 
 
@@ -80,6 +82,7 @@ class Pad:
     dur: float
     post: str = ""     # 뒤에 붙일 FFmpeg 필터
     gain: float = 1.0
+    synth: tuple | None = None   # (악기 키, [MIDI 음…]) → 가상악기로 화음 렌더링 (expr 대신)
 
 
 def kick(hi=160.0, lo=45.0, sweep=30.0, decay=6.0, amp=0.95, label="킥", dur=0.6, post="") -> Pad:
@@ -156,6 +159,19 @@ def glide(f0: float, f1: float, dur: float, wave="sine", label="", amp=0.4, deca
     return Pad(label, e, dur, post)
 
 
+def ch(inst: str, notes: list[int], label: str, dur: float = 1.4) -> Pad:
+    """가상악기 화음 패드."""
+    return Pad(label, "", dur, synth=(inst, tuple(notes)))
+
+
+TRIAD = {"": (0, 4, 7), "m": (0, 3, 7), "dim": (0, 3, 6), "maj7": (0, 4, 7, 11), "m7": (0, 3, 7, 10), "7": (0, 4, 7, 10),
+         "sus4": (0, 5, 7), "m7b5": (0, 3, 6, 10), "add9": (0, 4, 7, 14)}
+
+
+def voicing(root: int, kind: str) -> list[int]:
+    return [root + i for i in TRIAD[kind]]
+
+
 def seq(notes: list[float], step: float, wave="square", label="", amp=0.4, decay=10.0) -> Pad:
     """짧은 음을 차례로 (8비트 아르페지오 등)."""
     n = len(notes)
@@ -179,18 +195,43 @@ def _kits() -> list[Kit]:
     kits = [
         # 기본: 위 두 줄 드럼, 셋째 줄 베이스, 넷째 줄 코드. 베이스와 코드는 같은 세로줄끼리 맞아서
         # (C단조 Cm–A♭–E♭–B♭ 진행) 아무 줄이나 같이 쳐도 어울린다.
+        # 기본 (8x4): 위 두 줄 드럼, 셋째 줄 베이스, 넷째 줄 코드 (C단조).
+        # 베이스와 코드는 같은 세로줄끼리 같은 화음이라 아무 줄이나 같이 쳐도 어울린다.
         Kit("basic", "기본 비트", "🥁", 210, (
             kick(150, 48, 32, 6.5, 1.0, "킥", 0.55, post="lowpass=f=5000"),
             snare(190, 15, "스네어", post="highpass=f=140,lowpass=f=9000"),
             clap(), hat(55, "닫힌 햇", 0.2),
             hat(8, "오픈 햇", 0.6, 6500),
             Pad("림샷", f"0.6*(sin(2*PI*1700*t)*0.5+{NOISE()}*0.5)*{env(60)}", 0.15, "highpass=f=400"),
-            Pad("탐", f"0.85*sin(2*PI*(150*t-35*t*t))*{env(8)}", 0.6),
+            Pad("탐 하이", f"0.85*sin(2*PI*(200*t-45*t*t))*{env(9)}", 0.5),
             Pad("크래시", f"0.5*{NOISE()}*{env(2.0)}", 2.5, "highpass=f=4000"),
-            b808("C2", 2.5, "베이스 C", 1.2), b808("G#1", 2.5, "베이스 A♭", 1.2),
-            b808("D#2", 2.5, "베이스 E♭", 1.2), b808("A#1", 2.5, "베이스 B♭", 1.2),
-            rhodes(C("C4", "min"), "Cm"), rhodes(C("G#3", "maj"), "A♭"),
-            rhodes(C("D#4", "maj"), "E♭"), rhodes(C("A#3", "maj"), "B♭"),
+            kick(120, 40, 18, 3.0, 1.0, "킥 (길게)", 1.0, post="asoftclip=type=tanh"),
+            snare(230, 22, "스네어 2", 0.3, post="highpass=f=250"),
+            Pad("셰이커", f"0.5*{NOISE()}*sin(PI*min(t*14,1))*exp(-18*t)", 0.25, "highpass=f=5000"),
+            Pad("라이드", f"0.25*({NOISE()}+sin(2*PI*5200*t))*{env(4)}", 1.5, "highpass=f=5000"),
+            Pad("탐 로우", f"0.85*sin(2*PI*(130*t-30*t*t))*{env(7)}", 0.6),
+            Pad("카우벨", f"0.4*(sgn(sin(2*PI*545*t))+sgn(sin(2*PI*815*t)))*{env(9)}", 0.6, "bandpass=f=800:w=2:t=o"),
+            roll(8, 50, "햇 롤", 1.0),
+            roll(8, 14, "스네어 롤", 2.0, 300, crescendo=True),
+            b808("C2", 2.5, "베이스 C", 1.2), b808("D2", 2.5, "베이스 D", 1.2), b808("D#2", 2.5, "베이스 E♭", 1.2),
+            b808("F2", 2.5, "베이스 F", 1.2), b808("G2", 2.5, "베이스 G", 1.2), b808("G#1", 2.5, "베이스 A♭", 1.2),
+            b808("A#1", 2.5, "베이스 B♭", 1.2), b808("C3", 2.5, "베이스 C↑", 1.2),
+            ch("epiano", voicing(60, "m"), "Cm"), ch("epiano", voicing(62, "dim"), "Ddim"),
+            ch("epiano", voicing(63, ""), "E♭"), ch("epiano", voicing(65, "m"), "Fm"),
+            ch("epiano", voicing(67, "m"), "Gm"), ch("epiano", voicing(56, ""), "A♭"),
+            ch("epiano", voicing(58, ""), "B♭"), ch("epiano", voicing(72, "m"), "Cm↑"),
+        )),
+        # 코드 (8x4): 세로줄 = 같은 화음. 1줄 피아노 · 2줄 일렉피아노(7th) · 3줄 신스 패드 · 4줄 베이스
+        # C장조/A단조 대중가요 화음: C Dm Em F G Am E(→Am) G/B 대신 B♭(빌린 화음)
+        Kit("chords", "코드 (C장조)", "🎹", 260, tuple(
+            [ch("piano", voicing(r, k), lb) for r, k, lb in
+             ((60, "", "C"), (62, "m", "Dm"), (64, "m", "Em"), (65, "", "F"), (67, "", "G"), (57, "m", "Am"), (64, "", "E"), (58, "", "B♭"))] +
+            [ch("epiano", voicing(r, k), lb) for r, k, lb in
+             ((60, "maj7", "Cmaj7"), (62, "m7", "Dm7"), (64, "m7", "Em7"), (65, "maj7", "Fmaj7"), (67, "7", "G7"), (57, "m7", "Am7"), (64, "7", "E7"), (58, "add9", "B♭add9"))] +
+            [ch("pad", voicing(r, k), "패드 " + lb, 2.2) for r, k, lb in
+             ((60, "", "C"), (62, "m", "Dm"), (64, "m", "Em"), (65, "", "F"), (67, "", "G"), (57, "m", "Am"), (64, "", "E"), (58, "", "B♭"))] +
+            [ch("bass", [n], "베이스 " + lb, 0.9) for n, lb in
+             ((36, "C"), (38, "D"), (40, "E"), (41, "F"), (43, "G"), (45, "A"), (40, "E"), (34, "B♭"))]
         )),
         Kit("hiphop", "붐뱁 힙합", "🎤", 28, (
             kick(150, 48, 28, 7, label="킥", post="lowpass=f=3000"), snare(200, 16, "스네어", post="highpass=f=150,lowpass=f=7000"),
@@ -284,7 +325,7 @@ def _kits() -> list[Kit]:
             Pad("카바사", f"0.45*{NOISE()}*{env(25)}", 0.2, "highpass=f=6000"),
             Pad("우드블록", f"0.6*(sin(2*PI*1150*t)+0.5*sin(2*PI*1720*t))*{env(35)}", 0.2),
         )),
-        Kit("fx", "DJ 효과음", "💥", 55, (
+        Kit("fx", "DJ 효과음 (합성)", "💥", 55, (
             Pad("에어혼", "0.16*(sgn(sin(2*PI*440*t))+0.8*sgn(sin(2*PI*554*t))+0.6*sgn(sin(2*PI*659*t)))"
                 "*(between(t,0,0.16)+between(t,0.22,0.38)+between(t,0.46,1.35))", 1.5, "lowpass=f=3200,afade=t=out:st=1.15:d=0.25"),
             Pad("사이렌", "0.35*sin(2*PI*900*t-200*cos(2*PI*1.5*t))", 2.6, "afade=t=out:st=2.2:d=0.4"),
@@ -305,7 +346,7 @@ def _kits() -> list[Kit]:
         )),
     ]
     for k in kits:
-        assert len(k.pads) == 16, (k.key, len(k.pads))
+        assert len(k.pads) in (16, 32), (k.key, len(k.pads))
     return kits
 
 
@@ -344,7 +385,7 @@ class PadBank:
         try:
             for d in sorted(self.user_dir.iterdir()):
                 if d.is_dir():
-                    files = sorted(p for p in d.iterdir() if p.suffix.lower() in AUDIO_EXTS and p.is_file())[:16]
+                    files = sorted(p for p in d.iterdir() if p.suffix.lower() in AUDIO_EXTS and p.is_file())[:MAX_PADS]
                     if files:
                         out[d.name] = files
         except FileNotFoundError:
@@ -394,11 +435,16 @@ class PadBank:
             hit = self._cache.get(key)
         if hit is not None:
             return hit
-        r = subprocess.run(self._cmd_for(kit, idx), capture_output=True, timeout=20,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        if r.returncode != 0 or not r.stdout:
-            raise ValueError(f"패드 소리를 만들지 못했어요: {r.stderr.decode('utf-8', 'replace')[-200:]}")
-        data = r.stdout
+        bp = BUILTIN_KITS[kit].pads[idx] if kit in BUILTIN_KITS and 0 <= idx < len(BUILTIN_KITS[kit].pads) else None
+        if bp is not None and bp.synth:
+            from .instrument import Keyboard   # 순환 import 방지
+            data = Keyboard().render_chord(bp.synth[0], list(bp.synth[1]), bp.dur)
+        else:
+            r = subprocess.run(self._cmd_for(kit, idx), capture_output=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode != 0 or not r.stdout:
+                raise ValueError(f"패드 소리를 만들지 못했어요: {r.stderr.decode('utf-8', 'replace')[-200:]}")
+            data = r.stdout
         if not kit.startswith("user:"):  # 합성음은 피크를 맞추되, 종류별로 크기를 달리 (햇이 킥만큼 크면 시끄러움)
             a = np.frombuffer(data[: len(data) // 2 * 2], np.int16).astype(np.float32)
             peak = float(np.max(np.abs(a))) if a.size else 0.0
