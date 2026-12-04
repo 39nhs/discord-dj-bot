@@ -82,11 +82,11 @@ python -m venv .venv
 
 ### 처음 한 번
 ```bash
-git clone https://github.com/<내아이디>/discord-dj-bot.git ~/discord-dj-bot
+git clone https://github.com/39nhs/discord-dj-bot.git ~/discord-dj-bot
 cd ~/discord-dj-bot
 bash deploy/install.sh
 ```
-저장소가 **비공개**라면 먼저 `sudo apt install gh && gh auth login` 으로 로그인한 뒤 `gh repo clone <내아이디>/discord-dj-bot ~/discord-dj-bot` 로 받으세요.
+(공개 저장소라 로그인 없이 받아져요.)
 
 `install.sh`가 해 주는 것:
 1. ffmpeg, git, 파이썬, Deno(유튜브용) 설치
