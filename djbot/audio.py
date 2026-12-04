@@ -288,6 +288,7 @@ class Mixer(discord.AudioSource):
 
     PREPARE_LEAD = 25.0   # 곡 끝나기 이 시간(초) 전에 다음 곡 준비 요청
     IDLE_STOP_FRAMES = 100  # 2초간 아무 소리 없으면 송출 중단
+    MASTER_GAIN = 0.5       # 전체 출력 (볼륨 100 = 예전 50). 노래·패드·효과음 모두에 적용
 
     def __init__(self, emit: EventCallback, volume: float = 0.7) -> None:
         self.lock = threading.RLock()
@@ -761,6 +762,7 @@ class Mixer(discord.AudioSource):
             return SILENCE
         self._idle = 0
 
+        out *= self.MASTER_GAIN
         np.clip(out, -32768, 32767, out=out)
         peak = float(np.max(np.abs(out))) / 32768.0
         self.level = max(peak, self.level * 0.85)

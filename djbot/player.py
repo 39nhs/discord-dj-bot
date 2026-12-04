@@ -19,7 +19,7 @@ import discord
 from . import deck
 from .audio import FRAME_SEC, Mixer, PCMStream
 from .beat import BeatLooper
-from .effects import EffectState
+from .effects import BUILTIN_SCENES, EffectState
 from .launchpad import BufferStream, PadBank
 from .sources import Resolver, Track
 
@@ -112,6 +112,7 @@ class GuildPlayer:
 
         vol = self.store.setting(guild.id, "volume", self.cfg.default_volume)
         self.mixer = Mixer(self._emit, volume=vol / 100)
+        self._pre_scene: dict | None = None   # 씬을 켜기 전 소리 (같은 씬을 다시 누르면 여기로 돌아감)
         self.beat = BeatLooper()
         self.mixer.beat = self.beat
         self.last_pad = 0.0
@@ -528,6 +529,19 @@ class GuildPlayer:
         self.queue.clear()
         self._invalidate_next()
         return n
+
+    def toggle_scene(self, key: str) -> bool:
+        """씬 켜기. 지금 그 씬이 켜져 있으면 끄고 씬을 켜기 전 소리로 되돌린다. 켜졌으면 True."""
+        target = EffectState.from_dict(BUILTIN_SCENES[key]).to_dict()
+        cur = self.effects.to_dict()
+        if cur == target:
+            pre, self._pre_scene = self._pre_scene, None
+            self.effects = EffectState.from_dict(pre) if pre else EffectState()
+            return False
+        if not any(cur == EffectState.from_dict(v).to_dict() for v in BUILTIN_SCENES.values()):
+            self._pre_scene = cur           # 씬 → 다른 씬으로 바꿀 땐 맨 처음 소리를 그대로 기억
+        self.effects = EffectState.from_dict(target)
+        return True
 
     async def apply_effects(self, *, panel: bool = True) -> None:
         """현재 이펙트 상태를 지금 나오는 곡에 끊김 없이 적용."""

@@ -345,6 +345,8 @@
       ? `데크 A: <kbd>Z</kbd> CUE · <kbd>X</kbd> 재생 · <kbd>C</kbd> SYNC · <kbd>1</kbd>~<kbd>4</kbd> 핫큐 &nbsp;|&nbsp; 데크 B: <kbd>M</kbd> CUE · <kbd>,</kbd> 재생 · <kbd>.</kbd> SYNC · <kbd>7</kbd>~<kbd>0</kbd> 핫큐 &nbsp;|&nbsp; <kbd>←</kbd><kbd>→</kbd> 크로스페이더 · <kbd>T</kbd> 탭 · <kbd>Shift</kbd>+핫큐 = 지우기 · 노브는 끌기/휠, 더블클릭 = 처음 값 · 🎹 MIDI 매핑으로 컨트롤러도 연결돼요`
       : tab === "lp"
       ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · <kbd>\`</kbd> 비트 녹음 · 녹음 중에 친 패드는 박자에 맞춰 계속 반복돼요`
+      : tab === "scene"
+      ? `씬을 누르면 켜지고, <b>불 들어온 씬을 한 번 더 누르면 꺼져서</b> 씬 전 소리로 돌아가요 · 다른 씬을 누르면 바로 바뀌어요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
   }
   function renderKitBar() {
@@ -435,7 +437,12 @@
       if (mode === "hold") { b.classList.add("on"); send("fx_hold", { key, down: true }); }
       else { b.classList.toggle("on"); send("fx_toggle", { key }); }
     } else if (kind === "lp") { flash(b); send("lp", { kit, i: +key }); }
-    else if (kind === "scene") { flash(b); send("scene", { key }); }
+    else if (kind === "scene") {   // 켜진 씬을 다시 누르면 꺼짐 (화면은 바로 반영)
+      const wasOn = b.classList.contains("on");
+      $$('#padGrid .pad[data-kind="scene"].on').forEach((x) => x.classList.remove("on"));
+      if (!wasOn) b.classList.add("on");
+      flash(b); send("scene", { key });
+    }
     else if (kind === "sfx") { flash(b); send("sfx", { key }); }
     else if (kind === "preset") { flash(b); send("preset_load", { name: key }); }
     else if (kind === "add") { $("#presetName").value = ""; $("#presetDlg").showModal(); }

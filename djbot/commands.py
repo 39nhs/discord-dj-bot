@@ -506,10 +506,14 @@ class Music(commands.Cog):
                 raise UserError("그런 프리셋이 없어요. 장르 이름을 치면 목록이 나와요.")
             name = hit[0]
         p = await self.player_for(it)
-        p.effects = EffectState.from_dict(BUILTIN_SCENES[name])
+        on = p.toggle_scene(name)
         await it.response.defer()
         await p.apply_effects()
-        await reply(it, f"{SCENE_LABELS[name]} ({GENRE_LABELS[SCENE_GENRE[name]]}) 적용! → {p.effects.describe()}")
+        if on:
+            await reply(it, f"{SCENE_LABELS[name]} ({GENRE_LABELS[SCENE_GENRE[name]]}) 적용! → {p.effects.describe()}"
+                            "\n-# 같은 씬을 한 번 더 고르면 꺼져요.")
+        else:
+            await reply(it, f"{SCENE_LABELS[name]} 씬 끔 — 원래 소리로 돌아왔어요.")
 
     @app_commands.command(name="reset", description="모든 이펙트/EQ/속도/피치 초기화")
     async def reset(self, it: discord.Interaction) -> None:

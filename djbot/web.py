@@ -954,9 +954,9 @@ class WebServer:
         if key not in BUILTIN_SCENES:
             raise OpError("그런 씬이 없어요.")
         self._holds.pop(p.guild.id, None)
-        p.effects = EffectState.from_dict(BUILTIN_SCENES[key])
+        on = p.toggle_scene(key)
         await self._apply_soon(p)
-        return f"{SCENE_LABELS[key]} 씬!"
+        return f"{SCENE_LABELS[key]} 씬!" if on else f"{SCENE_LABELS[key]} 씬 끔 — 원래 소리로"
 
     async def op_fx_reset(self, c: Conn, d: dict) -> str:
         p = self._player(c)
