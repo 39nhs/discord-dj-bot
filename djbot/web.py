@@ -754,8 +754,7 @@ class WebServer:
             raise OpError("너무 길어요.")
         bot = self._bot()
         self._guild(c)
-        tracks, name = await bot.manager.resolver.search(query, None)
-        p = await self._ensure_voice(c)
+        (tracks, name), p = await asyncio.gather(bot.manager.resolver.search(query, None), self._ensure_voice(c))
         pos = await p.enqueue(tracks, front=bool(d.get("front")))
         if name or len(tracks) > 1:
             return f"📂 {name or '재생목록'}: {len(tracks)}곡 추가"
@@ -998,7 +997,7 @@ class WebServer:
 
     # ---- 런치패드 ----
     async def op_lp(self, c: Conn, d: dict) -> None:
-        p = self._player(c, True)
+        p = await self._ensure_voice(c)   # 봇이 채널 밖이면 사람 많은 음성 채널로 들어가서 바로 소리
         try:
             idx = int(d.get("i"))
         except (TypeError, ValueError):
@@ -1017,7 +1016,7 @@ class WebServer:
 
     # ---- 비트 녹음 (런치패드 루프) ----
     async def op_beat_rec(self, c: Conn, d: dict) -> str:
-        p = self._player(c, True)
+        p = await self._ensure_voice(c)
         b = p.beat
         if not b.hits and not b.recording and not b.playing:
             bpm, _src = p.dj_bpm()
@@ -1030,7 +1029,7 @@ class WebServer:
                 if on else f"⏹ 녹음 멈춤 · 패드 {len(b.hits)}개가 반복 재생돼요")
 
     async def op_beat_play(self, c: Conn, d: dict) -> str:
-        p = self._player(c, True)
+        p = await self._ensure_voice(c)
         if not p.beat.hits and not p.beat.playing:
             raise OpError("아직 녹음한 비트가 없어요. ⏺ 비트 녹음을 먼저 눌러 주세요.")
         on = p.beat.toggle_play()
@@ -1039,15 +1038,15 @@ class WebServer:
         return "▶ 비트 반복 재생" if on else "⏸ 비트 멈춤"
 
     async def op_beat_undo(self, c: Conn, d: dict) -> str:
-        n = self._player(c, True).beat.undo()
+        n = self._player(c).beat.undo()
         return f"↶ 마지막으로 녹음한 패드 {n}개를 지웠어요." if n else "지울 게 없어요."
 
     async def op_beat_clear(self, c: Conn, d: dict) -> str:
-        self._player(c, True).beat.clear()
+        self._player(c).beat.clear()
         return "🗑 비트를 모두 지웠어요."
 
     async def op_beat_set(self, c: Conn, d: dict) -> None:
-        p = self._player(c, True)
+        p = self._player(c)
         b = p.beat
         if "bpm" in d:
             b.set_tempo(bpm=self._num(d, "bpm", 50, 200))

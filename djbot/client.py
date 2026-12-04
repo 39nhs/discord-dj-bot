@@ -43,10 +43,13 @@ class DJBot(commands.Bot):
         self._on_ready_cb = on_ready_cb
         self._pads = pads
         self._alone_tasks: dict[int, asyncio.Task] = {}
+        self._warm_task: asyncio.Task | None = None
 
     async def setup_hook(self) -> None:
         self.manager = PlayerManager(self, self.cfg, self.store, self._pads)
         await self.add_cog(Music(self, self.manager))
+        # 유튜브 재생기 해석을 미리 (첫 곡 신청이 10초 넘게 걸리는 일 방지)
+        self._warm_task = asyncio.create_task(self.manager.resolver.warm_loop())
         guild = discord.Object(id=self.cfg.dev_guild_id) if self.cfg.dev_guild_id else None
         if guild:
             self.tree.copy_global_to(guild=guild)
@@ -71,6 +74,11 @@ class DJBot(commands.Bot):
             log.info("개발 서버(%s)에 명령 %d개 동기화", self.cfg.dev_guild_id, len(synced))
         else:
             log.info("전역 명령 %d개 동기화 (반영까지 몇 분 걸릴 수 있음)", len(synced))
+
+    async def close(self) -> None:
+        if self._warm_task:
+            self._warm_task.cancel()
+        await super().close()
 
     async def on_ready(self) -> None:
         log.info("로그인: %s (%s) · FFmpeg: %s", self.user, self.user.id, self.cfg.ffmpeg)

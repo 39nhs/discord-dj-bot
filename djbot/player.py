@@ -21,7 +21,7 @@ from .audio import FRAME_SEC, Mixer, PCMStream
 from .beat import BeatLooper
 from .effects import BUILTIN_SCENES, EffectState
 from .launchpad import BufferStream, PadBank
-from .sources import Resolver, Track
+from .sources import ResolveError, Resolver, Track
 
 if TYPE_CHECKING:
     from .config import Config
@@ -350,9 +350,19 @@ class GuildPlayer:
         self._invalidate_next()
         self._cancel_idle()
         asyncio.create_task(self.refresh_panel(force=True, announce=True))
+        # SponsorBlock 조회는 스트림 주소 얻기와 동시에 (예전엔 차례로 해서 최대 2초 더 늦었음)
+        sb = asyncio.create_task(self._sb_segments(track)) if seek == 0 and self.sponsorblock and track.video_id else None
         try:
-            await self.resolver.ensure_stream(track)
+            for _ in range(2):
+                await self.resolver.ensure_stream(track)
+                if track.stream_url:
+                    break
+                track.resolved_at = 0.0   # 그 사이 다른 곳에서 주소가 지워졌으면 다시 받기
+            if not track.stream_url:
+                raise ResolveError("오디오 스트림을 찾지 못했어요.")
         except Exception as e:
+            if sb:
+                sb.cancel()
             if gen == self._start_gen:
                 self.loading = False
                 self.current = None
@@ -360,14 +370,23 @@ class GuildPlayer:
             return False
         if gen != self._start_gen:
             return True  # 그 사이 다른 곡이 시작됨
-        if seek == 0 and self.sponsorblock:
-            try:
-                await asyncio.wait_for(self._sb_segments(track), 2.0)
-            except asyncio.TimeoutError:
-                pass
+        if sb is None and seek == 0 and self.sponsorblock and track.video_id:
+            sb = asyncio.create_task(self._sb_segments(track))   # 스포티파이 곡 등: 이제야 영상 ID를 앎
+        if sb is not None:
+            if not sb.done():
+                try:   # 스트림이 먼저 준비됐으면 아주 잠깐만 더 기다림
+                    await asyncio.wait_for(asyncio.shield(sb), 0.5)
+                except (asyncio.TimeoutError, Exception):
+                    pass
             if gen != self._start_gen:
                 return True
             seek = self._sb_start(track)
+        stream_url = track.stream_url
+        if not stream_url:
+            await self.notify(f"⚠️ **{track.display}** 을(를) 재생할 수 없어요: 스트림 주소가 사라졌어요.")
+            self.loading = False
+            self.current = None
+            return False
         self.loading = False
         self.mixer.swap(self._make_stream(track, seek), fade, align)
         self._ensure_playing()
@@ -424,8 +443,17 @@ class GuildPlayer:
             pos = 0
         else:
             self._invalidate_next()
+            if self.queue:   # 다음 곡 주소를 미리 받아 둠 → 건너뛰기/다음 곡이 바로 시작
+                asyncio.create_task(self._prefetch(self.queue[0]))
             await self.refresh_panel()
         return pos
+
+    async def _prefetch(self, t: Track) -> None:
+        try:
+            await self.resolver.ensure_stream(t)
+            await self._sb_segments(t)
+        except Exception:
+            pass
 
     def _skip_fade(self) -> float:
         return min(self.crossfade, 3.0) if self.crossfade > 0 else 0.3

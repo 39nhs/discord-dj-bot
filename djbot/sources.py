@@ -16,6 +16,8 @@ import yt_dlp
 log = logging.getLogger(__name__)
 
 STREAM_TTL = 3 * 3600  # 유튜브 스트림 URL은 몇 시간 뒤 만료되므로 재해석
+HEDGE_AFTER = 2.5   # 이 시간 안에 스트림 주소가 안 나오면 예비 방식도 같이 시도
+WARM_URL ="https://www.youtube.com/watch?v=jNQXAC9IVRw"   # 미리 준비용 (19초짜리 첫 유튜브 영상)
 
 
 @dataclass(eq=False)
@@ -106,6 +108,18 @@ class Resolver:
             return tracks, name
 
         target = query if URL_RE.match(query) else f"ytsearch1:{query}"
+        single_yt = bool(YT_ID_RE.search(query)) and "list=" not in query and "youtu" in query
+        if target.startswith("ytsearch1:") or single_yt:
+            # 제목 검색 / 유튜브 영상 링크: 검색과 스트림 주소 얻기를 한 번에 (따로 하면 그만큼 더 걸림)
+            try:
+                info = await self._extract_stream(target)
+                e = next((x for x in info.get("entries") or [] if x), None) if "entries" in info else info
+                t = self._from_info(e, requester_id) if e else None
+                if t and e.get("url"):
+                    self._apply_stream(t, e)
+                    return [t], None
+            except Exception as e:
+                log.info("한 번에 검색 실패, 일반 검색으로: %s", str(e)[:120])
         try:
             info = await self._run(self._extract, target, self._flat_opts)
         except yt_dlp.utils.DownloadError as e:
@@ -161,7 +175,10 @@ class Resolver:
             if i:
                 await asyncio.sleep(1.0 * i)
             try:
-                info = await self._run(self._extract, target, opts)
+                if i == 0 and len(tries) > 2:
+                    info = await self._hedged(target)
+                else:
+                    info = await self._run(self._extract, target, opts)
             except yt_dlp.utils.DownloadError as e:
                 last = e
                 msg = str(e)
@@ -177,6 +194,44 @@ class Resolver:
         if last is not None:
             raise ResolveError(_clean_err(last)) from last
         raise ResolveError("오디오 스트림을 찾지 못했어요.")
+
+    async def _hedged(self, target: str) -> dict:
+        """기본 방식은 보통 1~2초지만 가끔 20초 넘게 걸린다. HEDGE_AFTER초 안에 안 끝나면
+        예비 방식(android_vr, 늘 1초 안팎)도 같이 돌려서 먼저 끝난 쪽을 쓴다."""
+        main = asyncio.ensure_future(self._run(self._extract, target, self._full_opts))
+        # 검색은 원래 2~3초 걸리므로 조금 더 기다렸다가
+        done, _ = await asyncio.wait({main}, timeout=HEDGE_AFTER + (1.5 if target.startswith("ytsearch") else 0))
+        if done:
+            return main.result()
+        t0 = time.monotonic()
+        alt = asyncio.ensure_future(self._run(self._extract, target, self._fallback_opts))
+        pending: set = {main, alt}
+        err: BaseException | None = None
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for f in done:
+                e = f.exception()
+                if e is None and f.result():
+                    for p in pending:   # 늦게 끝나는 쪽 오류는 조용히 버림
+                        p.add_done_callback(lambda x: x.cancelled() or x.exception())
+                    if f is alt:
+                        log.info("스트림 주소: 기본 방식이 늦어서 예비 방식 사용 (+%.1f초)", time.monotonic() - t0)
+                    return f.result()
+                err = e or err
+        raise err or ResolveError("오디오 스트림을 찾지 못했어요.")
+
+    async def warm_loop(self, every: float = 1200.0) -> None:
+        """유튜브 재생기 해석(JS 풀이)은 가끔 10초 넘게 걸린다. 미리 주기적으로 해 둬서 곡 신청 때는 안 걸리게."""
+        while True:
+            t0 = time.monotonic()
+            try:
+                await self._run(self._extract, WARM_URL, self._full_opts)
+                dt = time.monotonic() - t0
+                if dt > 4:
+                    log.info("유튜브 재생기 미리 준비: %.1f초 걸림 (곡 신청 전에 끝내 둠)", dt)
+            except Exception as e:
+                log.info("유튜브 미리 준비 실패: %s", _clean_err(e)[:120])
+            await asyncio.sleep(every)
 
     async def related(self, track: Track, exclude: set[str], n: int = 5) -> list[Track]:
         """자동재생: 유튜브 믹스(RD) 재생목록에서 비슷한 곡 가져오기."""

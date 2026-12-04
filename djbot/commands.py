@@ -155,8 +155,9 @@ class Music(commands.Cog):
     # ------------------------------------------------------------------ 재생
     async def _play(self, it: discord.Interaction, query: str, front: bool) -> None:
         await it.response.defer(thinking=True)
-        p = await self.player_for(it, connect=True)
-        tracks, name = await self.m.resolver.search(query, it.user.id)
+        # 음성 채널 연결과 곡 검색을 동시에 (차례로 하면 그만큼 늦게 시작)
+        p, (tracks, name) = await asyncio.gather(self.player_for(it, connect=True),
+                                                 self.m.resolver.search(query, it.user.id))
         pos = await p.enqueue(tracks, front=front)
         await it.followup.send(self._added_text(tracks, name, pos, front))
 
@@ -220,8 +221,9 @@ class Music(commands.Cog):
                 await msg.add_reaction("🔎")
             except discord.HTTPException:
                 pass
-            p = await self._player_for_member(msg.guild, msg.author, msg.channel, connect=True)
-            tracks, name = await self.m.resolver.search(query, msg.author.id)
+            p, (tracks, name) = await asyncio.gather(
+                self._player_for_member(msg.guild, msg.author, msg.channel, connect=True),
+                self.m.resolver.search(query, msg.author.id))
             pos = await p.enqueue(tracks)
             text = self._added_text(tracks, name, pos, False)
         except (UserError, ResolveError, ValueError) as e:

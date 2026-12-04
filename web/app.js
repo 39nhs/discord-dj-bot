@@ -375,11 +375,13 @@
 
   // ------------------------------------------------------------------ 비트 녹음 (런치패드 루프)
   let BT = null, btAt = 0;
+  // 봇이 아직 음성 채널 밖이어도 비트 녹음 줄은 늘 보이게 (누르면 봇이 알아서 들어옴)
+  const BEAT0 = { rec: false, play: false, bpm: 90, bars: 2, quant: 16, comp: 200, metro: true, n: 0, pos: 0, len: 1, steps: [] };
   function renderBeat(b) {
+    b = b || BEAT0;
     BT = b; btAt = performance.now();
     const bar = $("#beatBar");
-    bar.hidden = tab !== "lp" || !b;
-    if (!b) return;
+    bar.hidden = tab !== "lp";
     $("#bbRec").classList.toggle("on", b.rec);
     $("#bbRec").textContent = b.rec ? "⏹ 녹음 멈춤" : "⏺ 비트 녹음";
     $("#bbPlay").classList.toggle("on", b.play && !b.rec);
