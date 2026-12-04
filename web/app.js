@@ -295,6 +295,7 @@
     const isDJ = tab === "dj";
     grid.hidden = isDJ;
     $("#djDeck").hidden = !isDJ;
+    $(".layout").classList.toggle("dj-mode", isDJ);   // PC: DJ 탭일 땐 가운데 칸을 넓게
     $("#sizeSeg").style.display = isDJ ? "none" : "";
     const items = isDJ ? [] : padItems();
     renderKitBar();

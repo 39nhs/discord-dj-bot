@@ -126,6 +126,7 @@
         <button type="button" class="btn midi-map" id="djMidiBtn" title="MIDI 컨트롤러의 노브·버튼을 DJ 기능에 연결">🎹 MIDI 매핑<small id="djMidiState">연결 안 됨</small></button>
       </div>
 
+      <div class="dj-col dj-mix">
       <div class="dj-block">
         <h3>필터 <small>왼쪽 = 먹먹하게(LPF) · 오른쪽 = 가볍게(HPF) · 더블클릭 = 가운데</small></h3>
         <div class="filter-row"><span>LPF</span><input type="range" id="djFilter" min="-1" max="1" step="0.01" value="0" aria-label="DJ 필터"><span>HPF</span></div>
@@ -136,6 +137,9 @@
         <div class="iso" id="djIso"></div>
         <button type="button" class="btn small ghost dj-reset" id="djReset" title="필터 가운데, 아이솔레이터 100%, KILL 해제">↺ 필터·아이솔레이터 초기화</button>
       </div>
+      </div>
+
+      <div class="dj-col dj-perf">
 
       <div class="dj-block">
         <h3>루프 <small id="loopHint">박자 단위로 반복 · 다시 누르면 해제</small></h3>
@@ -166,6 +170,9 @@
         <div class="cues" id="djCues"></div>
       </div>
 
+      </div>
+
+      <div class="dj-col dj-out">
       <div class="dj-block">
         <h3>전환 → 다음 곡</h3>
         <div class="trans-btns" id="djTrans"></div>
@@ -178,6 +185,7 @@
           <span id="recTime" class="rec-time"></span>
         </div>
         <ul class="rec-list" id="recList"></ul>
+      </div>
       </div>
 
       <label class="dj-toggle"><input type="checkbox" id="sbToggle"><span>유튜브 영상 속 <b>노래가 아닌 구간</b>(뮤비 앞뒤 멘트·영상 속 광고·구독 부탁) 자동 건너뛰기</span></label>

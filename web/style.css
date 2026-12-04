@@ -454,3 +454,53 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
   .midi-row { grid-template-columns: minmax(0, 1fr) auto auto auto; }
   .midi-row code { grid-column: 1 / -1; grid-row: 2; }
 }
+
+/* ===================== PC 기준 DJ 화면 ===================== */
+/* DJ 탭을 열면 가운데 칸(DJ 데크)을 넓히고, 데크 안을 DJ 소프트웨어처럼 왼쪽 믹서 / 오른쪽 퍼포먼스로 나눠요 */
+@media (min-width: 1181px) {
+  .layout.dj-mode { max-width: 1880px; grid-template-columns: minmax(270px, .9fr) minmax(0, 2.6fr) minmax(250px, .9fr); }
+}
+@media (min-width: 761px) and (max-width: 1180px) {
+  .layout.dj-mode { grid-template-areas: "pads pads" "deck add" "mixer mixer" "queue voice" "console console"; }
+}
+.card.pads { container: pads / inline-size; }
+.dj-col { display: grid; gap: 14px; align-content: start; min-width: 0; }
+@container pads (min-width: 660px) {
+  .djdeck { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 18px 0; }
+  .dj-info, .dj-toggle { grid-column: 1 / -1; }
+  .dj-mix { padding-right: 20px; border-right: 1px solid var(--line); }
+  .dj-perf { padding-left: 20px; }
+  .dj-out { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 0;
+    padding-top: 16px; border-top: 1px solid var(--line); }
+  .dj-out > .dj-block:first-child { padding-right: 20px; }
+  .dj-out > .dj-block + .dj-block { padding-left: 20px; border-left: 1px solid var(--line); }
+  .dj-mix .iso { gap: 12px; }
+  .dj-mix .iso-row { padding: 6px 0; }
+  .loop-btns { grid-template-columns: repeat(4, 1fr); }
+  .trans-btns button { padding: 14px 4px; }
+  .rec-list { max-height: 120px; }
+}
+@container pads (min-width: 720px) {
+  .loop-btns { grid-template-columns: repeat(8, 1fr); }
+  .loop-btns button { padding: 12px 2px; }
+}
+@container pads (min-width: 960px) {
+  .djdeck { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+  .dj-out { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); }
+}
+/* 노트북(세로 820px 이하): 한 화면에 들어가게 간격 줄이기 */
+@media (min-width: 761px) and (max-height: 820px) {
+  .layout.dj-mode { padding-top: 10px; gap: 12px; }
+  .layout.dj-mode .card.pads { padding-top: 12px; padding-bottom: 12px; }
+  .djdeck { gap: 12px; }
+  .dj-col { gap: 10px; }
+  .dj-block { gap: 6px; }
+  .readout { padding: 6px 12px; }
+  .readout b { font-size: 26px; }
+  .loop-btns button, .cues button, .trans-btns button { padding-top: 8px; padding-bottom: 8px; }
+  .jump-btns button { padding-top: 7px; padding-bottom: 7px; }
+  .dj-mix .iso-row { padding: 2px 0; }
+}
+@container pads (min-width: 660px) {
+  @media (max-height: 820px) { .dj-out { padding-top: 10px; } .trans-btns button { padding: 10px 4px; } }
+}
