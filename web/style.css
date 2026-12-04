@@ -131,6 +131,12 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
 .pill.starting i, .pill.stopping i { background: #ffc531; animation: blink 1s infinite; }
 .pill.error i { background: #ff4d6d; }
 .btn.power.on { background: transparent; }
+#botRestart[hidden] { display: none; }
+.vhealth { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin: -4px 0 12px; padding: 6px 10px; border-radius: var(--ctl-radius); background: var(--panel-2);
+  border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.vhealth[hidden] { display: none; }
+.vhealth.bad { border-color: #ff4d6d; color: var(--text); }
 .guild { flex: 1 1 180px; max-width: 280px; }
 .guild select { padding: 8px 10px; }
 .theme-pick { display: flex; gap: 6px; margin-left: auto; }

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 import time
@@ -119,6 +120,7 @@ class GuildPlayer:
         self._panel_last = 0.0
         self._panel_lock = asyncio.Lock()
         self._ticker: asyncio.Task | None = None
+        self._reconnecting = False
         self._idle_task: asyncio.Task | None = None
         self._start_gen = 0
         self._next_gen = 0
@@ -197,9 +199,12 @@ class GuildPlayer:
             except Exception:
                 pass
         self.vc = None
-        if reason:
-            await self.notify(reason)
-        await self.refresh_panel(force=True)
+        try:
+            if reason:
+                await self.notify(reason)
+            await self.refresh_panel(force=True)
+        except Exception:   # 봇이 이미 꺼지는 중이면 메시지 수정이 실패할 수 있음
+            pass
         if self.panel_view:
             self.panel_view.stop()
         self.manager.players.pop(self.guild.id, None)
@@ -1241,15 +1246,83 @@ class GuildPlayer:
             self.panel_msg = None
         await self.refresh_panel(force=True, announce=True)
 
+    def voice_info(self) -> dict:
+        """음성 송출 상태 (진단용): 종단간 암호화(DAVE) 준비 여부, 핑, 믹서 처리 시간."""
+        vc = self.vc
+        if not vc or not vc.is_connected():
+            return {"on": False}
+        st = getattr(vc, "_connection", None)
+        dave = int(getattr(st, "dave_protocol_version", 0) or 0)
+        ready = bool(getattr(st, "can_encrypt", False)) if dave else True
+        try:
+            lat = vc.average_latency
+        except Exception:
+            lat = float("inf")
+        m = self.mixer
+        humans = [x for x in getattr(vc.channel, "members", []) if not x.bot]
+        return {"on": True, "e2ee": dave, "ready": ready, "sending": vc.is_playing(),
+                "ping": round(lat * 1000) if math.isfinite(lat) else None,
+                "mix_ms": round(m.read_ms, 2), "mix_max": round(m.read_max, 1), "slow": m.slow_reads,
+                "listeners": len(humans)}
+
+    def _voice_line(self, v: dict) -> str:
+        enc = (f"E2EE v{v['e2ee']} {'준비됨' if v['ready'] else '❌ 준비 안 됨'}" if v["e2ee"] else "암호화 없음")
+        return (f"{enc} · 듣는 사람 {v['listeners']}명 · 송출 {'중' if v['sending'] else '멈춤'} · 핑 {v['ping']}ms"
+                f" · 프레임 평균 {v['mix_ms']}ms 최대 {v['mix_max']}ms · 20ms 초과 {v['slow']}번")
+
     async def _tick_loop(self) -> None:
-        """재생 중엔 10초마다 진행바 갱신."""
+        """재생 중엔 10초마다 진행바 갱신 + 음성 송출 상태 점검."""
+        n = 0
+        last_key = None
+        not_ready = 0
         try:
             while True:
-                await asyncio.sleep(10)
-                if self.current is not None and self.panel_msg is not None and not self.is_paused:
+                await asyncio.sleep(5)
+                n += 1
+                try:
+                    v = self.voice_info()
+                    if v.get("on"):
+                        key = (v["e2ee"], v["ready"])
+                        if key != last_key or n % 60 == 0:   # 바뀌었을 때 + 5분마다
+                            log.info("🔊 음성 상태 [%s]: %s", self.guild.name, self._voice_line(v))
+                            last_key = key
+                            self.mixer.read_max = 0.0
+                        bad = v["e2ee"] and not v["ready"] and v["listeners"] > 0 and self.current is not None
+                        not_ready = not_ready + 1 if bad else 0
+                        if not_ready == 4:   # 20초 넘게 암호화가 안 되면 → 다른 사람에게 안 들림
+                            log.warning("E2EE(DAVE) 세션이 준비되지 않아 소리가 안 들릴 수 있어요 → 음성 재연결")
+                            await self.reconnect_voice()
+                            not_ready = 0
+                except Exception:
+                    log.exception("voice health")
+                if n % 2 == 0 and self.current is not None and self.panel_msg is not None and not self.is_paused:
                     await self.refresh_panel()
         except asyncio.CancelledError:
             pass
+
+    async def reconnect_voice(self) -> bool:
+        """대기열·재생 위치는 그대로 두고 음성 연결만 새로 맺는다."""
+        vc = self.vc
+        if vc is None or vc.channel is None:
+            return False
+        ch = vc.channel
+        self._reconnecting = True
+        try:
+            try:
+                vc.stop()
+            except Exception:
+                pass
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+            self.vc = await ch.connect(self_deaf=True, timeout=20)
+            self._ensure_playing()
+            log.info("🔁 음성 재연결: %s", ch.name)
+            return True
+        finally:
+            self._reconnecting = False
 
 
 class PlayerManager:

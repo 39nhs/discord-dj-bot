@@ -16,6 +16,7 @@
   <div class="botctl">
     <span id="botStatus" class="pill"><i></i><span>연결 중…</span></span>
     <button id="botPower" class="btn power" type="button">봇 켜기</button>
+    <button id="botRestart" class="btn ghost" type="button" title="봇 다시 켜기 — 음성 채널에 있었다면 다시 들어가서 듣던 곡을 이어서 틀어요">⟳ 재시작</button>
   </div>
 
   <label class="guild">
@@ -195,6 +196,10 @@
       <button class="btn small ghost" data-op="leave" type="button" id="leaveBtn">나가기</button>
     </div>
     <ul id="voiceList" class="vlist"></ul>
+    <div class="vhealth" id="vHealth" hidden>
+      <span id="vHealthTxt"></span>
+      <button class="btn small ghost" data-op="voice_reconnect" type="button" title="소리가 안 들리면 눌러 보세요 (대기열은 그대로)">🔁 음성 재연결</button>
+    </div>
     <label class="fader sfxvol">
       <span>효과음 볼륨 <b id="sfxVal">80%</b></span>
       <input type="range" id="sfxVol" min="0" max="200" step="5" value="80" data-send="sfx_volume" data-arg="v">

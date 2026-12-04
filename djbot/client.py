@@ -19,16 +19,19 @@ if TYPE_CHECKING:
 log = logging.getLogger("djbot")
 
 INVITE_PERMS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True,
-                                   read_message_history=True, manage_messages=True,
+                                   read_message_history=True, manage_messages=True, add_reactions=True,
                                    connect=True, speak=True, use_voice_activation=True)
 
 
 class DJBot(commands.Bot):
     def __init__(self, cfg: Config, store: Store, on_ready_cb: Callable[["DJBot"], None] | None = None,
-                 pads=None) -> None:
+                 pads=None, message_content: bool = True) -> None:
         intents = discord.Intents.default()
         intents.voice_states = True
         intents.members = False
+        # 채팅에 노래 제목만 써서 신청하려면 메시지 내용을 읽어야 함 (개발자 포털에서 켜야 하는 권한 인텐트).
+        # 꺼져 있으면 BotRunner 가 이 인텐트 없이 다시 켠다 (@봇 멘션 신청은 인텐트 없이도 됨).
+        intents.message_content = message_content
         super().__init__(command_prefix=commands.when_mentioned, intents=intents,
                          activity=discord.Activity(type=discord.ActivityType.listening, name="/play · /help"))
         self.cfg = cfg
@@ -63,6 +66,10 @@ class DJBot(commands.Bot):
         if self._on_ready_cb:
             self._on_ready_cb(self)
 
+    async def on_message(self, message: discord.Message) -> None:
+        # 접두사 명령은 안 씀. 채팅 노래 신청은 Music 코그의 on_message 리스너가 처리.
+        return
+
     async def shutdown(self) -> None:
         if self.manager:
             for p in list(self.manager.players.values()):
@@ -79,7 +86,8 @@ class DJBot(commands.Bot):
             return
         # 봇이 강제로 끊긴 경우
         if member.id == self.user.id and after.channel is None:
-            await p.disconnect()
+            if not getattr(p, "_reconnecting", False):   # 음성 재연결 중이면 무시
+                await p.disconnect()
             return
         ch = p.vc.channel
         humans = [m for m in ch.members if not m.bot]

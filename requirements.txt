@@ -1,5 +1,5 @@
 discord.py[voice]>=2.7.0
-yt-dlp>=2025.11.12
+yt-dlp[default]>=2025.11.12
 spotipy>=2.24.0
 python-dotenv>=1.0.0
 numpy>=1.26

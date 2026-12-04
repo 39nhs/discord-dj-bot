@@ -18,6 +18,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 from typing import Any, Callable
 
 import discord
@@ -306,6 +307,9 @@ class Mixer(discord.AudioSource):
         self._prep_fired = False
         self._idle = 0
         self.level = 0.0  # 최근 출력 레벨 (0~1), 패널 VU 미터용
+        self.read_ms = 0.0        # 프레임 하나 만드는 평균 시간(ms), 진단용
+        self.read_max = 0.0
+        self.slow_reads = 0
         # ---- DJ 도구 ----
         self.gate = 0             # 전환 효과가 끝날 때까지 다음 곡 진입을 늦추는 프레임 수
         self.recorder: deck.Recorder | None = None
@@ -648,12 +652,21 @@ class Mixer(discord.AudioSource):
         return False
 
     def read(self) -> bytes:
+        t0 = time.perf_counter()
         with self.lock:
             try:
-                return self._read()
+                out = self._read()
             except Exception:  # 오디오 스레드가 죽지 않도록
                 log.exception("mixer error")
-                return SILENCE
+                out = SILENCE
+        # 한 프레임(20ms) 만드는 데 걸린 시간 — 20ms를 넘으면 소리가 끊긴다
+        ms = (time.perf_counter() - t0) * 1000
+        self.read_ms += (ms - self.read_ms) * 0.02
+        if ms > self.read_max:
+            self.read_max = ms
+        if ms > 20:
+            self.slow_reads += 1
+        return out
 
     def _handle_side_pending(self) -> None:
         p = self.side_pending

@@ -121,6 +121,10 @@
     pw.classList.toggle("on", on);
     pw.classList.toggle("accent", !on);
     pw.disabled = b.status === "stopping";
+    const rs = $("#botRestart");
+    rs.hidden = !b.has_token;
+    rs.disabled = b.status === "stopping" || b.status === "starting";
+    if (b.note && b.status === "online") pill.title = b.note;
     const inv = $("#inviteBox");
     inv.hidden = !b.invite;
     if (b.invite) $("#inviteLink").href = b.invite;
@@ -560,6 +564,17 @@
         <small>${c.members.length ? esc(c.members.join(", ")) : "아무도 없음"}</small></div>
         ${here ? `<span class="tag">봇 있음</span>` : `<button class="btn small" data-join="${c.id}">들어가기</button>`}</li>`;
     }).join("");
+    renderVoiceHealth(p?.voice_info);
+  }
+  function renderVoiceHealth(v) {
+    const box = $("#vHealth");
+    box.hidden = !v?.on;
+    if (!v?.on) return;
+    const enc = v.e2ee ? (v.ready ? "🔒 암호화 OK" : "⚠️ 암호화 준비 안 됨 (안 들릴 수 있음)") : "🔓 암호화 없음";
+    const bad = (v.e2ee && !v.ready) || v.mix_ms > 15;
+    box.classList.toggle("bad", bad);
+    $("#vHealthTxt").textContent = `${enc} · 핑 ${v.ping ?? "?"}ms · 프레임 ${v.mix_ms}ms${v.slow ? ` · 끊김 ${v.slow}` : ""}`;
+    $("#vHealthTxt").title = "프레임: 소리 20ms를 만드는 데 걸리는 평균 시간 (20ms 넘으면 끊김)";
   }
   $("#voiceList").addEventListener("click", (ev) => { const b = ev.target.closest("[data-join]"); if (b) send("join", { channel: b.dataset.join }); });
 
@@ -625,6 +640,10 @@
     }
   });
   $("#restartBot").addEventListener("click", () => { send("restart_bot"); $("#settings").close(); });
+  $("#botRestart").addEventListener("click", () => {
+    if (S?.player?.connected && !confirm("봇을 다시 켤까요? 잠깐 끊겼다가 같은 음성 채널로 돌아와서 이어서 틀어요.")) return;
+    send("restart_bot");
+  });
 
   // ------------------------------------------------------------------ DJ 테이블 (데크 A / B + 믹서)
   const AB = "AB";

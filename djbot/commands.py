@@ -25,6 +25,10 @@ class UserError(Exception):
     pass
 
 
+REQ_PREFIX_RE = re.compile(r"^[!！](?:p|play|재생|노래|ㅔ)\s+(.+)$", re.I | re.S)
+URL_LIKE_RE = re.compile(r"^https?://\S+$")
+
+
 async def reply(it: discord.Interaction, content: str | None = None, *, ephemeral: bool = False, **kw) -> None:
     if it.response.is_done():
         await it.followup.send(content, ephemeral=ephemeral, **kw)
@@ -107,11 +111,13 @@ class Music(commands.Cog):
     async def player_for(self, it: discord.Interaction, *, connect: bool = False) -> GuildPlayer:
         if it.guild is None:
             raise UserError("서버 안에서만 쓸 수 있어요.")
-        member = it.user
+        return await self._player_for_member(it.guild, it.user, it.channel, connect=connect)
+
+    async def _player_for_member(self, guild: discord.Guild, member, channel, *, connect: bool = False) -> GuildPlayer:
         if connect:
             if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
                 raise UserError("먼저 음성 채널에 들어가 주세요! 🎧")
-            p = self.m.get(it.guild)
+            p = self.m.get(guild)
             if p.vc and p.vc.is_connected():
                 err = check_control(p, member)
                 if err:
@@ -123,13 +129,13 @@ class Music(commands.Cog):
                         raise UserError(err)
                 await p.connect(member.voice.channel)
         else:
-            p = self.m.peek(it.guild.id)
+            p = self.m.peek(guild.id)
             if p is None or p.vc is None:
                 raise UserError("봇이 음성 채널에 없어요. `/play` 로 시작하세요.")
             err = check_control(p, member)
             if err:
                 raise UserError(err)
-        p.text_channel = it.channel
+        p.text_channel = channel
         return p
 
     async def cog_app_command_error(self, it: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -152,6 +158,10 @@ class Music(commands.Cog):
         p = await self.player_for(it, connect=True)
         tracks, name = await self.m.resolver.search(query, it.user.id)
         pos = await p.enqueue(tracks, front=front)
+        await it.followup.send(self._added_text(tracks, name, pos, front))
+
+    @staticmethod
+    def _added_text(tracks: list[Track], name: str | None, pos: int, front: bool) -> str:
         if name or len(tracks) > 1:
             text = f"📂 **{name or '재생목록'}** 에서 {len(tracks)}곡을 {'맨 앞에 ' if front else ''}추가했어요."
         elif pos == 0:
@@ -160,7 +170,81 @@ class Music(commands.Cog):
             text = f"➕ 대기열 {pos}번: **{tracks[0].display}** `{fmt_time(tracks[0].duration)}`"
         if tracks[0].source == "spotify":
             text += "\n-# 스포티파이 곡은 유튜브에서 같은 곡을 찾아 재생해요."
-        await it.followup.send(text)
+        return text
+
+    # ------------------------------------------------------------------ 채팅으로 노래 신청
+    #  · 신청 채널(/songchannel)에서는 제목이나 링크만 쓰면 바로 추가
+    #  · 어느 채널에서든  @봇 노래제목   또는   !p 노래제목  (!재생, !play, !노래 도 됨)
+    def _request_query(self, msg: discord.Message) -> str | None:
+        text = (msg.content or "").strip()
+        if not text:
+            return None
+        me = self.bot.user
+        if me is not None:
+            m = re.match(rf"^<@!?{me.id}>\s*(.*)$", text, re.S)
+            if m:
+                return m.group(1).strip() or None
+        m = REQ_PREFIX_RE.match(text)
+        if m:
+            return m.group(1).strip() or None
+        if msg.channel.id == self.m.store.setting(msg.guild.id, "request_channel"):
+            if text.startswith(("/", "#", "//", "-", "!", "<", "http") ) and not URL_LIKE_RE.match(text):
+                return None   # 명령·잡담 표시(# // -)는 무시
+            return text
+        return None
+
+    @commands.Cog.listener()
+    async def on_message(self, msg: discord.Message) -> None:
+        if msg.author.bot or msg.guild is None or not isinstance(msg.author, discord.Member):
+            return
+        query = self._request_query(msg)
+        if not query:
+            return
+        if len(query) > 300:
+            query = query[:300]
+        try:
+            try:
+                await msg.add_reaction("🔎")
+            except discord.HTTPException:
+                pass
+            p = await self._player_for_member(msg.guild, msg.author, msg.channel, connect=True)
+            tracks, name = await self.m.resolver.search(query, msg.author.id)
+            pos = await p.enqueue(tracks)
+            text = self._added_text(tracks, name, pos, False)
+        except (UserError, ResolveError, ValueError) as e:
+            text = f"⚠️ {e}"
+        except Exception as e:
+            log.exception("채팅 노래 신청 오류")
+            text = f"⚠️ 오류가 났어요: `{type(e).__name__}: {str(e)[:150]}`"
+        try:
+            await msg.reply(text, mention_author=False, suppress_embeds=True)
+        except discord.HTTPException:
+            pass
+        try:
+            await msg.remove_reaction("🔎", self.bot.user)
+        except discord.HTTPException:
+            pass
+
+    @app_commands.command(name="songchannel", description="이 채널을 노래 신청 채널로 (채팅에 제목만 쓰면 바로 추가)")
+    @app_commands.describe(off="True 로 하면 신청 채널 해제")
+    async def songchannel(self, it: discord.Interaction, off: bool = False) -> None:
+        if it.guild is None:
+            raise UserError("서버 안에서만 쓸 수 있어요.")
+        perms = getattr(it.user, "guild_permissions", None)
+        if not perms or not (perms.manage_guild or perms.manage_channels):
+            raise UserError("서버 관리 또는 채널 관리 권한이 있어야 바꿀 수 있어요.")
+        store = self.m.store
+        if off:
+            store.set_setting(it.guild_id, "request_channel", None)
+            await reply(it, "🎵 노래 신청 채널을 해제했어요. (`@봇 제목` 이나 `!p 제목` 은 계속 돼요)")
+            return
+        store.set_setting(it.guild_id, "request_channel", it.channel_id)
+        text = (f"🎵 이제 <#{it.channel_id}> 에 **노래 제목이나 링크만 쓰면** 바로 대기열에 들어가요!\n"
+                "-# 잡담은 `#` 이나 `//` 로 시작하면 무시해요. 다른 채널에서는 `@봇 제목` 또는 `!p 제목`.")
+        if not self.bot.intents.message_content:
+            text += ("\n⚠️ 지금은 개발자 포털에서 **MESSAGE CONTENT INTENT** 가 꺼져 있어서 제목만 쓰는 건 안 되고 "
+                     "`@봇 제목` 만 돼요. 포털 → Bot → Privileged Gateway Intents 에서 켠 뒤 웹에서 봇 재시작!")
+        await reply(it, text)
 
     @app_commands.command(name="play", description="노래 재생 (검색어, 유튜브/스포티파이 링크, 재생목록)")
     @app_commands.describe(query="노래 제목 또는 유튜브/스포티파이 링크")
@@ -680,6 +764,7 @@ class Music(commands.Cog):
         e.add_field(name="▶️ 재생", inline=False, value=(
             "`/play` 검색어·유튜브·스포티파이 링크(곡/앨범/플레이리스트)\n"
             "`/playnext` 다음 곡으로 끼워넣기 · `/search` 골라서 재생\n"
+            "💬 채팅으로: `@봇 제목` · `!p 제목` · `/songchannel` 로 정한 채널엔 **제목만** 써도 추가\n"
             "`/skip` `/previous` `/pause` `/resume` `/stop` `/seek 1:23`"))
         e.add_field(name="📜 대기열", inline=False, value=(
             "`/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay`\n"

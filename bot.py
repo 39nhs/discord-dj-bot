@@ -9,6 +9,9 @@ import asyncio
 import logging
 import socket
 import sys
+import threading
+import time
+import traceback
 import webbrowser
 
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
@@ -22,6 +25,32 @@ logging.getLogger("discord.voice_state").setLevel(logging.WARNING)
 log = logging.getLogger("djbot")
 
 
+def start_loop_watchdog(loop: asyncio.AbstractEventLoop, limit: float = 1.0) -> None:
+    """이벤트 루프가 limit초 넘게 멈추면(= 명령 응답·음성 연결이 늦어짐) 그때 실행 중이던 코드를 로그에 남긴다."""
+    beat = [time.monotonic()]
+    loop_tid = threading.get_ident()
+
+    async def tick() -> None:
+        while True:
+            beat[0] = time.monotonic()
+            await asyncio.sleep(0.2)
+
+    def watch() -> None:
+        reported = 0.0
+        while True:
+            time.sleep(0.25)
+            b = beat[0]
+            lag = time.monotonic() - b
+            if lag > limit and b != reported:
+                reported = b
+                frame = sys._current_frames().get(loop_tid)
+                stack = "".join(traceback.format_stack(frame)[-8:]) if frame else "?"
+                log.warning("⏳ 이벤트 루프가 %.1f초째 멈춰 있어요 (명령·음성 응답이 늦어짐). 실행 중인 코드:\n%s", lag, stack)
+
+    loop.create_task(tick())
+    threading.Thread(target=watch, name="loop-watchdog", daemon=True).start()
+
+
 def _lan_ip() -> str | None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -32,6 +61,7 @@ def _lan_ip() -> str | None:
 
 
 async def amain() -> None:
+    start_loop_watchdog(asyncio.get_running_loop())
     logs = LogBuffer()
     logging.getLogger().addHandler(logs)
     runner = BotRunner()

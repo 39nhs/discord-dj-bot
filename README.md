@@ -105,7 +105,8 @@ DJ 탭의 **🎹 MIDI 매핑**을 누르고 (크롬/엣지) → 기능 옆 **학
 
 1. https://discord.com/developers/applications 에서 **New Application**을 누릅니다.
 2. 왼쪽 **Bot** 메뉴에서 **Reset Token**을 누르고, 나온 토큰을 복사해 둡니다 (남에게 보여주면 안 돼요).
-3. 특권 인텐트(Privileged Intents)는 **켤 필요 없어요**.
+3. 같은 **Bot** 화면의 Privileged Gateway Intents 에서 **MESSAGE CONTENT INTENT** 를 켜 주세요.
+   채팅에 노래 제목만 써서 신청할 때 필요해요. 안 켜도 봇은 돌아가고, 그때는 `@봇 제목` 으로만 신청돼요.
 4. 봇을 처음 실행하면 콘솔에 **서버 초대 링크**가 출력돼요. 그 링크로 서버에 초대하면 됩니다.
 
 ## 2. 실행 (Windows)
@@ -230,6 +231,7 @@ PC에서 코드 수정 → git push → (최대 5분) → 라즈베리파이가 
 | 분류 | 명령 |
 |---|---|
 | 재생 | `/play` `/playnext` `/search` `/skip` `/previous` `/pause` `/resume` `/stop` `/seek 1:23` `/join` `/leave` |
+| 채팅 신청 | `@봇 제목` · `!p 제목` (`!재생` `!노래`) · `/songchannel` 로 정한 채널엔 **제목·링크만** 써도 추가 (`#` `//` 로 시작하면 잡담) |
 | 대기열 | `/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay` `/songlist` (튼 곡·지금 곡·대기열을 링크와 함께 txt 파일로) |
 | 믹싱 | `/volume` `/crossfade 6` `/speed 1.2` `/pitch -3` `/tone bass:8 treble:-2` |
 | EQ | `/eq band` `/eq preset` `/eq show` |

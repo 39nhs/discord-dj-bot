@@ -29,7 +29,7 @@ echo "==> [3/5] 파이썬 가상환경 + 패키지"
 [ -x .venv/bin/python ] || python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q -r requirements.txt
-.venv/bin/pip install -q -U yt-dlp
+.venv/bin/pip install -q -U "yt-dlp[default]"
 
 echo "==> [4/5] .env 설정"
 if [ ! -f .env ]; then

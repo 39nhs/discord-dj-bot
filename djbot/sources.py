@@ -82,6 +82,9 @@ class Resolver:
             base["cookiefile"] = cfg.cookies_file
         self._flat_opts = {**base, "extract_flat": "in_playlist", "playlistend": cfg.max_playlist}
         self._full_opts = {**base, "format": "bestaudio[acodec=opus]/bestaudio/best", "noplaylist": True}
+        # 기본 클라이언트가 막혔을 때 쓰는 예비 클라이언트 (음질은 조금 낮을 수 있음)
+        self._fallback_opts = {**self._full_opts, "format": "bestaudio/best",
+                               "extractor_args": {"youtube": {"player_client": ["android_vr", "default"]}}}
         self.spotify = SpotifyResolver(cfg)
 
     async def _run(self, fn, *args):
@@ -138,10 +141,7 @@ class Resolver:
             target = f"ytsearch1:{track.query or track.title}"
         else:
             target = track.url
-        try:
-            info = await self._run(self._extract, target, self._full_opts)
-        except yt_dlp.utils.DownloadError as e:
-            raise ResolveError(_clean_err(e)) from e
+        info = await self._extract_stream(target)
         if info and "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
@@ -150,6 +150,33 @@ class Resolver:
         if not info or not info.get("url"):
             raise ResolveError("오디오 스트림을 찾지 못했어요.")
         self._apply_stream(track, info)
+
+    async def _extract_stream(self, target: str) -> dict:
+        """유튜브가 가끔 '봇이 아닌지 확인' 등으로 막을 때가 있어서(특히 '- Topic' 음원) 몇 번 다르게 다시 시도."""
+        tries = [self._full_opts, self._full_opts]
+        if "youtube.com" in target or target.startswith("ytsearch"):
+            tries.append(self._fallback_opts)
+        last: Exception | None = None
+        for i, opts in enumerate(tries):
+            if i:
+                await asyncio.sleep(1.0 * i)
+            try:
+                info = await self._run(self._extract, target, opts)
+            except yt_dlp.utils.DownloadError as e:
+                last = e
+                msg = str(e)
+                log.warning("스트림 얻기 실패 (%d/%d) %s: %s", i + 1, len(tries), target, _clean_err(e)[:160])
+                if any(s in msg for s in ("Private video", "Video unavailable", "removed", "copyright",
+                                          "members", "Premium", "confirm your age")):
+                    break   # 다시 해도 안 되는 경우
+                continue
+            if info and (info.get("url") or info.get("entries")):
+                if i:
+                    log.info("스트림 얻기 성공 (%d번째 시도)", i + 1)
+                return info
+        if last is not None:
+            raise ResolveError(_clean_err(last)) from last
+        raise ResolveError("오디오 스트림을 찾지 못했어요.")
 
     async def related(self, track: Track, exclude: set[str], n: int = 5) -> list[Track]:
         """자동재생: 유튜브 믹스(RD) 재생목록에서 비슷한 곡 가져오기."""

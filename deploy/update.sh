@@ -34,7 +34,7 @@ fi
 STAMP="$APP_DIR/data/.ytdlp-updated"
 if [ ! -f "$STAMP" ] || [ -n "$(find "$STAMP" -mmin +1440 2>/dev/null)" ]; then
   BEFORE="$(as_user .venv/bin/python -m pip show yt-dlp 2>/dev/null | awk '/^Version/{print $2}')"
-  as_user .venv/bin/pip install -q -U yt-dlp || true
+  as_user .venv/bin/pip install -q -U "yt-dlp[default]" || true
   AFTER="$(as_user .venv/bin/python -m pip show yt-dlp 2>/dev/null | awk '/^Version/{print $2}')"
   as_user mkdir -p "$APP_DIR/data"
   as_user touch "$STAMP"

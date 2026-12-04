@@ -78,6 +78,7 @@ class BotRunner:
         self.task: asyncio.Task | None = None
         self.status = "offline"  # offline | starting | online | stopping | error
         self.error: str | None = None
+        self.note: str | None = None      # 켜져 있지만 알려 줄 것 (예: 메시지 내용 인텐트 꺼짐)
 
     @property
     def has_token(self) -> bool:
@@ -87,7 +88,7 @@ class BotRunner:
         self.status = "online"
         self.error = None
 
-    async def start(self) -> None:
+    async def start(self, message_content: bool = True) -> None:
         from .client import DJBot
 
         if self.status in ("starting", "online", "stopping"):
@@ -97,18 +98,24 @@ class BotRunner:
             self.status, self.error = "error", "봇 토큰이 없어요. 설정에서 토큰을 넣어 주세요."
             return
         self.status, self.error = "starting", None
-        bot = DJBot(self.cfg, self.store, self._ready, self.pads)
+        self.note = None if message_content else (
+            "개발자 포털 → Bot → MESSAGE CONTENT INTENT 가 꺼져 있어서, 채팅 신청은 @봇 멘션으로만 돼요.")
+        bot = DJBot(self.cfg, self.store, self._ready, self.pads, message_content=message_content)
         self.bot = bot
         self.task = asyncio.create_task(self._run(bot, self.cfg.token))
 
     async def _run(self, bot, token: str) -> None:
         err = None
+        retry = False
         try:
             await bot.start(token)
         except discord.LoginFailure:
             err = "토큰이 올바르지 않아요. 개발자 포털에서 Reset Token 후 다시 넣어 주세요."
         except discord.PrivilegedIntentsRequired:
-            err = "개발자 포털에서 필요한 인텐트가 꺼져 있어요."
+            if bot.intents.message_content:
+                retry = True   # 메시지 내용 인텐트 없이 다시 켜기
+            else:
+                err = "개발자 포털에서 필요한 인텐트가 꺼져 있어요."
         except asyncio.CancelledError:
             pass
         except Exception as e:  # 네트워크 등
@@ -124,7 +131,12 @@ class BotRunner:
                 self.bot = None
                 self.status = "error" if err else "offline"
                 self.error = err
-                log.info("봇 꺼짐%s", f" ({err})" if err else "")
+                if retry:
+                    log.warning("MESSAGE CONTENT 인텐트가 꺼져 있어요 → 그 인텐트 없이 다시 켜요 "
+                                "(채팅 신청은 @봇 멘션으로만 동작). 개발자 포털 → Bot 에서 켜면 제목만 써도 돼요.")
+                    asyncio.get_running_loop().call_soon(lambda: asyncio.ensure_future(self.start(False)))
+                else:
+                    log.info("봇 꺼짐%s", f" ({err})" if err else "")
 
     async def stop(self) -> None:
         bot, task = self.bot, self.task
@@ -474,6 +486,7 @@ class WebServer:
         st: dict[str, Any] = {
             "bot": {
                 "status": r.status, "error": r.error, "has_token": r.has_token,
+                "note": r.note if bot else None,
                 "user": str(bot.user) if bot and bot.user else None,
                 "avatar": bot.user.display_avatar.url if bot and bot.user else None,
                 "invite": getattr(bot, "invite_url", None) if bot else None,
@@ -533,6 +546,7 @@ class WebServer:
             "holding": list(hold[1]) if hold else [],
             "scene": next((k for k, v in _SCENE_STATES.items() if v == p.effects.to_dict()), None),
             "dj": p.dj_state(),
+            "voice_info": p.voice_info(),
         }
         st["recordings"] = self.recordings()
         st["pos"] = p.position() if p.current else None
@@ -572,9 +586,57 @@ class WebServer:
         return "봇을 껐어요."
 
     async def op_restart_bot(self, c: Conn, d: dict) -> str:
+        # 음성 채널에 있던 서버는 재시작 뒤 같은 채널에 다시 들어가서 듣던 곡(위치 포함)과 대기열을 이어서 튼다
+        snap = []
+        bot = self._bot()
+        if bot and getattr(bot, "manager", None):
+            for p in list(bot.manager.players.values()):
+                if p.vc and p.vc.channel:
+                    tracks = ([p.current.copy()] if p.current else []) + [t.copy() for t in p.queue]
+                    snap.append((p.guild.id, p.vc.channel.id, getattr(p.text_channel, "id", None),
+                                 tracks, p.position() if p.current else 0.0))
         await self.runner.stop()
+        self._holds.clear()
         await self.runner.start()
+        if snap:
+            asyncio.create_task(self._rejoin(snap))
+            return "봇을 다시 켜는 중이에요… 켜지면 음성 채널에 다시 들어가서 이어서 틀어요."
         return "봇을 다시 켜는 중이에요…"
+
+    async def _rejoin(self, snap: list) -> None:
+        for _ in range(120):            # 최대 60초 기다림
+            await asyncio.sleep(0.5)
+            bot = self._bot()
+            if self.runner.status == "online" and bot and bot.is_ready() and bot.manager:
+                break
+            if self.runner.status in ("error", "offline") and self.runner.bot is None:
+                return
+        else:
+            return
+        for gid, cid, tid, tracks, pos in snap:
+            try:
+                g = bot.get_guild(gid)
+                ch = g.get_channel(cid) if g else None
+                if ch is None or not [m for m in ch.members if not m.bot]:
+                    continue
+                p = bot.manager.get(g)
+                if tid and g.get_channel(tid):
+                    p.text_channel = g.get_channel(tid)
+                await p.connect(ch)
+                if tracks:
+                    await p.enqueue(tracks)
+                    if pos > 3 and p.current is not None and not p.current.is_live:
+                        await p.seek(pos)
+                log.info("재시작 후 음성 채널 복귀: %s / %s (%d곡)", g.name, ch.name, len(tracks))
+            except Exception:
+                log.exception("재시작 후 음성 채널 복귀 실패")
+        self.kick()
+
+    async def op_voice_reconnect(self, c: Conn, d: dict) -> str:
+        p = self._player(c, need_vc=True)
+        if not await p.reconnect_voice():
+            raise OpError("봇이 음성 채널에 없어요.")
+        return "음성 연결을 새로 맺었어요."
 
     async def op_set_token(self, c: Conn, d: dict) -> str:
         if not c.trusted:
