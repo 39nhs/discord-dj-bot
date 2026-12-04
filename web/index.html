@@ -123,6 +123,7 @@
           <button type="button" class="btn small" data-bpmscale="2" title="BPM 두 배로">×2</button>
           <button type="button" class="btn small ghost" id="bpmAuto" title="자동 분석 값으로">자동</button>
         </div>
+        <button type="button" class="btn midi-map" id="djMidiBtn" title="MIDI 컨트롤러의 노브·버튼을 DJ 기능에 연결">🎹 MIDI 매핑<small id="djMidiState">연결 안 됨</small></button>
       </div>
 
       <div class="dj-block">
@@ -133,15 +134,31 @@
       <div class="dj-block">
         <h3>아이솔레이터 <small>저·중·고음 따로 조절 · KILL = 완전히 빼기</small></h3>
         <div class="iso" id="djIso"></div>
+        <button type="button" class="btn small ghost dj-reset" id="djReset" title="필터 가운데, 아이솔레이터 100%, KILL 해제">↺ 필터·아이솔레이터 초기화</button>
       </div>
 
       <div class="dj-block">
         <h3>루프 <small id="loopHint">박자 단위로 반복 · 다시 누르면 해제</small></h3>
+        <div class="loop-bar">
         <div class="seg" id="loopMode">
           <button type="button" data-lmode="loop" class="on" title="누르면 반복 시작, 다시 누르면 해제 (곡은 멈춰 있음)">루프</button>
           <button type="button" data-lmode="roll" title="누르고 있는 동안만 반복, 떼면 원래 흐름으로 (곡은 뒤에서 계속 흘러감)">롤</button>
         </div>
+        <span class="loop-size">
+          <button type="button" class="btn small" data-loopsz="0.5" title="루프 길이 반으로 ( [ )">½</button>
+          <button type="button" class="btn small" data-loopsz="2" title="루프 길이 두 배로 ( ] )">×2</button>
+          <button type="button" class="btn small ghost" id="loopOff" title="루프 끄기">끄기</button>
+        </span>
+        </div>
         <div class="loop-btns" id="loopBtns"></div>
+      </div>
+
+      <div class="dj-block">
+        <h3>비트 점프 <small>BPM 기준으로 앞뒤로 건너뛰기 · ← → = 4박 (Shift = 16박)</small></h3>
+        <div class="jump-btns" id="djJump">
+          <button type="button" class="btn" data-jump="-16">◀ 16</button><button type="button" class="btn" data-jump="-4">◀ 4</button><button type="button" class="btn" data-jump="-1">◀ 1</button>
+          <button type="button" class="btn" data-jump="1">1 ▶</button><button type="button" class="btn" data-jump="4">4 ▶</button><button type="button" class="btn" data-jump="16">16 ▶</button>
+        </div>
       </div>
 
       <div class="dj-block">
@@ -273,6 +290,30 @@
       <span class="pl-save"><input id="plName" maxlength="32" placeholder="예: 금요일 파티"><button class="btn accent" type="button" id="plSave">저장</button></span>
     </label>
     <ul class="pl-list" id="plList"></ul>
+    <div class="modal-actions"><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
+  </form>
+</dialog>
+
+<dialog id="midiDlg" class="modal midi-dlg">
+  <form method="dialog" class="modal-body">
+    <h2>🎹 MIDI 매핑 <small id="midiDev">연결 안 됨</small></h2>
+    <div class="midi-top">
+      <button type="button" class="btn accent" id="midiConnect">MIDI 장치 연결</button>
+      <span class="midi-mon" id="midiMon" title="마지막으로 들어온 MIDI 신호">신호 대기 중…</span>
+    </div>
+    <p class="midi-help"><b>학습</b>을 누르고 컨트롤러의 노브를 돌리거나 버튼을 누르면 연결돼요. 노트(패드) 연결은 DJ 탭에서만, 노브·페이더(CC)는 어느 탭에서나 동작해요.
+      <b>SHIFT</b>를 누른 채로: 핫큐 = 지우기 · 루프 = 롤(반대 모드) · KILL = 누르는 동안만.</p>
+    <div class="midi-opts">
+      <label><input type="checkbox" id="midiTakeover" checked> 소프트 테이크오버 <small>(노브 위치가 화면 값을 지나갈 때부터 움직여 값이 튀지 않게)</small></label>
+      <label><input type="checkbox" id="midiLed" checked> 버튼 불빛 보내기 <small>(켜진 루프·KILL·핫큐를 컨트롤러 LED로)</small></label>
+    </div>
+    <div class="midi-tools">
+      <button type="button" class="btn small" id="midiPreset" title="노트 36~51을 쓰는 4×4 패드 컨트롤러용">4×4 패드 기본 배치</button>
+      <button type="button" class="btn small" id="midiExport">내보내기</button>
+      <label class="btn small midi-import">불러오기<input type="file" id="midiImport" accept=".json,application/json" hidden></label>
+      <button type="button" class="btn small ghost" id="midiClear">모두 지우기</button>
+    </div>
+    <div class="midi-list" id="midiList"></div>
     <div class="modal-actions"><button class="btn ghost" value="cancel" formnovalidate>닫기</button></div>
   </form>
 </dialog>

@@ -922,6 +922,18 @@ class WebServer:
     async def op_dj_loop_off(self, c: Conn, d: dict) -> None:
         self._player(c).loop_off()
 
+    async def op_dj_jump(self, c: Conn, d: dict) -> str | None:
+        p = self._player(c, True)
+        beats = self._num(d, "beats", -64, 64)
+        if beats == 0:
+            return None
+        known = await p.beat_jump(beats)
+        return None if known else "BPM을 아직 몰라서 120 기준으로 건너뛰었어요."
+
+    async def op_dj_reset(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.mixer.bus.set(filter=0.0, iso=[1.0, 1.0, 1.0], kill=[False, False, False])
+
     async def op_dj_transition(self, c: Conn, d: dict) -> str:
         p = self._player(c, True)
         kind = str(d.get("kind", ""))

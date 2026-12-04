@@ -540,6 +540,16 @@ class GuildPlayer:
     def loop_off(self) -> None:
         self.mixer.loop_off()
 
+    async def beat_jump(self, beats: float) -> bool:
+        """박자 단위로 앞/뒤로 건너뛰기. BPM을 모르면 120 기준 (False 반환)."""
+        if self.current is None:
+            raise ValueError("재생 중인 곡이 없어요.")
+        bpm = self.dj_bpm()[0]
+        # 들리는 BPM은 속도 이펙트가 반영된 값 → 곡 시간으로 되돌려 계산
+        sec_per_beat = 60.0 * self.effects.tempo() / (bpm or 120.0)
+        await self.seek(max(0.0, self.position() + beats * sec_per_beat))
+        return bpm is not None
+
     async def transition(self, kind: str) -> None:
         if kind not in TRANSITIONS:
             raise ValueError("그런 전환 효과는 없어요.")

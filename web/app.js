@@ -333,7 +333,7 @@
     $$("#sizeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.size === size));
     $("#modeSeg").style.visibility = tab === "fx" ? "visible" : "hidden";
     $("#padHint").innerHTML = isDJ
-      ? `키보드 <kbd>1</kbd>~<kbd>8</kbd> 루프 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> 핫큐 · <kbd>T</kbd> 탭 템포 · <kbd>Space</kbd> 재생/정지 · 필터·아이솔레이터는 FFmpeg 재시작 없이 바로 적용돼요`
+      ? `키보드 <kbd>1</kbd>~<kbd>8</kbd> 루프 · <kbd>[</kbd><kbd>]</kbd> 루프 길이 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> 핫큐 · <kbd>←</kbd><kbd>→</kbd> 비트 점프 · <kbd>T</kbd> 탭 템포 · <kbd>Space</kbd> 재생/정지 · 🎹 MIDI 매핑으로 컨트롤러 노브·버튼도 연결돼요`
       : tab === "lp"
       ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · 노래 위에 바로 겹쳐 나와요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
@@ -623,50 +623,6 @@
   });
   $("#restartBot").addEventListener("click", () => { send("restart_bot"); $("#settings").close(); });
 
-  // ------------------------------------------------------------------ MIDI 패드 컨트롤러
-  // 노트 36~51 (드럼 랙 / 드럼 모드 4x4, 왼쪽 아래부터) → 4x4 패드. 그 밖의 노트는 순서대로 나눠 배치.
-  function midiIndex(note, count) {
-    if (note >= 36 && note <= 51 && count <= 16) {
-      const i = note - 36, row = Math.floor(i / 4), col = i % 4;
-      return (3 - row) * 4 + col;
-    }
-    return ((note % count) + count) % count;
-  }
-  const midiHeld = new Map();
-  function onMidi(ev) {
-    const [st, note, vel] = ev.data;
-    const cmd = st & 0xf0;
-    const pads = $$("#padGrid .pad:not(.add)");
-    if (!pads.length) return;
-    if (cmd === 0x90 && vel > 0) {
-      const b = pads[midiIndex(note, pads.length)];
-      if (!b) return;
-      midiHeld.set(note, b);
-      b._down = true; b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 90);
-      padDown(b);
-    } else if (cmd === 0x80 || (cmd === 0x90 && vel === 0)) {
-      const b = midiHeld.get(note);
-      if (b) { midiHeld.delete(note); padUp(b); }
-    }
-  }
-  window.__djMidi = onMidi; // 테스트용
-  $("#midiBtn").addEventListener("click", async () => {
-    if (!navigator.requestMIDIAccess) { toast("이 브라우저는 MIDI를 지원하지 않아요. 크롬/엣지에서 열어 주세요.", "error"); return; }
-    try {
-      const acc = await navigator.requestMIDIAccess();
-      const hook = () => {
-        const ins = [...acc.inputs.values()];
-        ins.forEach((i) => { i.onmidimessage = onMidi; });
-        $("#midiBtn").classList.toggle("on", ins.length > 0);
-        $("#midiBtn").textContent = ins.length ? `🎹 ${ins[0].name}${ins.length > 1 ? ` 외 ${ins.length - 1}` : ""}` : "🎹 MIDI";
-        return ins.length;
-      };
-      acc.onstatechange = hook;
-      const n = hook();
-      toast(n ? "MIDI 컨트롤러 연결됨! 패드를 쳐 보세요 🎹" : "연결된 MIDI 장치가 없어요. USB를 꽂으면 자동으로 잡혀요.", n ? "ok" : "error");
-    } catch (e) { toast("MIDI 권한이 거부됐어요.", "error"); }
-  });
-
   // ------------------------------------------------------------------ DJ 데크
   let loopMode = store.get("loopMode", "loop");
   const BEAT_LABEL = { 0.125: "1/8", 0.25: "1/4", 0.5: "1/2", 1: "1", 2: "2", 4: "4", 8: "8", 16: "16" };
@@ -689,6 +645,7 @@
       paintRange(el);
     });
     $$("#loopMode button").forEach((b) => b.classList.toggle("on", b.dataset.lmode === loopMode));
+    buildMidiActs(); renderMidiList();
   }
   function renderDJ(dj, recs) {
     if (!dj) return;
@@ -724,6 +681,7 @@
     }
     $("#sbToggle").checked = !!dj.sponsorblock;
     renderPlaylists(dj.playlists || []);
+    midiLeds();
   }
   $("#djFilter").addEventListener("dblclick", () => { const el = $("#djFilter"); el.value = 0; paintRange(el); send("dj_filter", { v: 0 }); });
   bindSlider($("#djFilter"), (v) => send("dj_filter", { v: Math.abs(v) < 0.03 ? 0 : v }), 40);
@@ -732,19 +690,40 @@
     const on = !b.classList.contains("on"); b.classList.toggle("on", on);
     send("dj_kill", { band: +b.dataset.kill, on });
   });
-  $$("#loopMode button").forEach((b) => b.addEventListener("click", () => {
-    loopMode = b.dataset.lmode; store.set("loopMode", loopMode);
-    $$("#loopMode button").forEach((x) => x.classList.toggle("on", x === b));
+  function setLoopMode(m) {
+    loopMode = m; store.set("loopMode", loopMode);
+    $$("#loopMode button").forEach((x) => x.classList.toggle("on", x.dataset.lmode === m));
     toast(loopMode === "roll" ? "롤: 누르고 있는 동안만 반복, 떼면 곡이 흘러간 자리로 돌아와요" : "루프: 누르면 반복, 다시 누르면 해제");
-  }));
-  function loopDown(b) {
+    midiLeds();
+  }
+  $$("#loopMode button").forEach((b) => b.addEventListener("click", () => setLoopMode(b.dataset.lmode)));
+  function loopDown(b, roll = loopMode === "roll") {
     const beats = +b.dataset.beats;
-    if (loopMode === "roll") { b.classList.add("on"); send("dj_loop", { beats, slip: true }); return; }
+    b._roll = roll;
+    if (roll) { b.classList.add("on"); send("dj_loop", { beats, slip: true }); return; }
     const lp = S?.player?.dj?.loop;
     if (lp?.on && lp.beats === beats) { b.classList.remove("on"); send("dj_loop_off"); }
     else { $$("#loopBtns button").forEach((x) => x.classList.toggle("on", x === b)); send("dj_loop", { beats, slip: false }); }
   }
-  function loopUp(b) { if (loopMode === "roll" && b._down) { b.classList.remove("on"); send("dj_loop_off"); } b._down = false; }
+  function loopUp(b) { if (b._roll && b._down) { b.classList.remove("on"); send("dj_loop_off"); } b._down = false; b._roll = false; }
+  function loopResize(f) {
+    const lp = S?.player?.dj?.loop, sizes = catalog.loop_beats || [];
+    if (!lp?.on) { toast("루프가 켜져 있을 때 길이를 바꿀 수 있어요."); return; }
+    const i = sizes.indexOf(lp.beats) + (f > 1 ? 1 : -1);
+    if (i < 0 || i >= sizes.length) return;
+    send("dj_loop", { beats: sizes[i], slip: lp.slip });
+  }
+  function beatJump(n) { const b = $(`#djJump [data-jump="${n}"]`); if (b) flash(b); send("dj_jump", { beats: n }); }
+  function djReset() {
+    const f = $("#djFilter"); f.value = 0; paintRange(f);
+    $$("[data-iso]").forEach((el, i) => { el.value = 1; paintRange(el); $(`[data-isov="${i}"]`).textContent = "100%"; });
+    $$("[data-kill]").forEach((b) => b.classList.remove("on"));
+    send("dj_reset");
+  }
+  $$("[data-loopsz]").forEach((b) => b.addEventListener("click", () => loopResize(+b.dataset.loopsz)));
+  $("#loopOff").addEventListener("click", () => send("dj_loop_off"));
+  $("#djJump").addEventListener("click", (ev) => { const b = ev.target.closest("[data-jump]"); if (b) beatJump(+b.dataset.jump); });
+  $("#djReset").addEventListener("click", djReset);
   (() => {
     const box = $("#loopBtns");
     box.addEventListener("pointerdown", (ev) => { const b = ev.target.closest("[data-beats]"); if (!b) return; ev.preventDefault();
@@ -792,10 +771,13 @@
     if (confirm(`녹음 파일 ‘${b.dataset.recdel}’을(를) 지울까요? 되돌릴 수 없어요.`)) send("rec_delete", { name: b.dataset.recdel });
   });
   $("#sbToggle").addEventListener("change", (ev) => send("sponsorblock", { on: ev.target.checked }));
-  // 키보드: 1~8 루프, QWER 핫큐, T 탭
+  // 키보드: 1~8 루프, QWER 핫큐, T 탭, [ ] 루프 길이, ← → 비트 점프
   const djHeld = new Set();
   function djKey(ev, down) {
     const k = ev.key.toLowerCase();
+    const extra = { "[": () => loopResize(0.5), "]": () => loopResize(2),
+      arrowleft: () => beatJump(ev.shiftKey ? -16 : -4), arrowright: () => beatJump(ev.shiftKey ? 16 : 4) }[k];
+    if (extra) { ev.preventDefault(); if (down && !ev.repeat) extra(); return; }
     let b = null;
     if (/^[1-8]$/.test(k)) b = $$("#loopBtns [data-beats]")[+k - 1];
     const ci = "qwer".indexOf(k);
@@ -831,6 +813,366 @@
     const d = ev.target.closest("[data-pldel]");
     if (d && confirm(`재생목록 ‘${d.dataset.pldel}’을(를) 지울까요?`)) send("pl_delete", { name: d.dataset.pldel });
   });
+
+  // ------------------------------------------------------------------ MIDI (패드 + DJ 매핑)
+  // 매핑 키: n=노트, c=CC, p=피치벤드 + 채널(0~15 또는 * = 아무 채널) + 번호. 예) "c0:7", "n*:36"
+  const midi = {
+    acc: null, map: {}, learn: null, shift: false,
+    held: new Map(),     // 누르고 있는 매핑 버튼 → 기능 id (떼는 신호 처리)
+    ccDown: new Map(),   // CC 버튼의 눌림 상태
+    knob: new Map(),     // 노브별 소프트 테이크오버 상태
+    sent: new Map(),     // LED로 보낸 마지막 상태
+    lastCh: new Map(),   // "n:36" → 마지막으로 들어온 채널 (아무 채널 매핑의 LED용)
+    changeT: new Map(), hintAt: new Map(),
+  };
+  try { midi.map = JSON.parse(store.get("midiMap", "{}")) || {}; } catch { midi.map = {}; }
+  const midiOpt = { takeover: store.get("midiTakeover", "1") === "1", led: store.get("midiLed", "1") === "1" };
+  const MKEY_RE = /^([ncp])(\*|\d{1,2}):(\d{1,3})$/;
+  let ACTS = [];
+  const actById = (id) => ACTS.find((a) => a.id === id);
+  function buildMidiActs() {
+    const A = [];
+    const add = (id, label, group, kind = "btn") => A.push({ id, label, group, kind });
+    add("play", "재생 / 일시정지", "재생"); add("next", "다음 곡", "재생"); add("prev", "이전 곡", "재생");
+    add("shift", "SHIFT (누르는 동안)", "재생");
+    add("vol", "볼륨", "노브 · 페이더", "knob"); add("filter", "필터 (LPF ↔ HPF)", "노브 · 페이더", "knob");
+    ["LOW", "MID", "HIGH"].forEach((n, i) => add("iso" + i, `아이솔레이터 ${n}`, "노브 · 페이더", "knob"));
+    add("speed", "속도", "노브 · 페이더", "knob"); add("pitch", "피치", "노브 · 페이더", "knob");
+    add("filter_reset", "필터·아이솔레이터 초기화", "노브 · 페이더");
+    ["LOW", "MID", "HIGH"].forEach((n, i) => add("kill" + i, `KILL ${n}`, "KILL"));
+    (catalog.loop_beats || []).forEach((b) => add("loop:" + b, `루프 ${BEAT_LABEL[b] || b}박`, "루프"));
+    add("loop_off", "루프 끄기", "루프"); add("loop_half", "루프 길이 ½", "루프"); add("loop_double", "루프 길이 ×2", "루프");
+    add("roll_mode", "루프 ↔ 롤 모드 바꾸기", "루프");
+    [-16, -4, -1, 1, 4, 16].forEach((n) => add("jump:" + n, `비트 점프 ${n > 0 ? "+" : ""}${n}박`, "비트 점프"));
+    [0, 1, 2, 3].forEach((i) => add("cue" + i, `핫큐 ${i + 1}`, "핫큐"));
+    (catalog.transitions || []).forEach((t) => add("trans:" + t.key, t.label, "전환"));
+    add("tap", "TAP 템포", "BPM"); add("bpm_half", "BPM ÷2", "BPM"); add("bpm_double", "BPM ×2", "BPM");
+    add("rec", "녹음 시작 / 멈춤", "녹음");
+    ACTS = A;
+  }
+  const KNOB_EL = {
+    vol: () => $("#vol"), filter: () => $("#djFilter"),
+    iso0: () => $('[data-iso="0"]'), iso1: () => $('[data-iso="1"]'), iso2: () => $('[data-iso="2"]'),
+    speed: () => $('[data-fx="speed"]'), pitch: () => $('[data-fx="pitch"]'),
+  };
+
+  function parseMidi(d) {
+    const st = d[0] & 0xf0, ch = d[0] & 0x0f;
+    if (st === 0x90 || st === 0x80) return { t: "n", ch, num: d[1], v: d[2], on: st === 0x90 && d[2] > 0 };
+    if (st === 0xb0) return { t: "c", ch, num: d[1], v: d[2] };
+    if (st === 0xe0) return { t: "p", ch, num: 0, v: (((d[2] << 7) | d[1]) / 16383) * 127 };
+    return null;
+  }
+  const mkey = (m, any) => `${m.t}${any ? "*" : m.ch}:${m.num}`;
+  function lookup(m) {
+    for (const k of [mkey(m), mkey(m, true)]) if (midi.map[k] && actById(midi.map[k].a)) return [k, midi.map[k]];
+    return [null, null];
+  }
+  function describeKey(k) {
+    const r = MKEY_RE.exec(k); if (!r) return k;
+    const ch = r[2] === "*" ? "모든 ch" : `ch ${+r[2] + 1}`;
+    return r[1] === "n" ? `노트 ${r[3]} · ${ch}` : r[1] === "c" ? `CC ${r[3]} · ${ch}` : `피치벤드 · ${ch}`;
+  }
+  function setMon(t) { const el = $("#midiMon"); if (el) el.textContent = t; }
+
+  // 패드 탭: 노트 36~51 (드럼 랙 / 드럼 모드 4x4, 왼쪽 아래부터) → 4x4 패드. 그 밖의 노트는 순서대로 나눠 배치.
+  function midiIndex(note, count) {
+    if (note >= 36 && note <= 51 && count <= 16) {
+      const i = note - 36, row = Math.floor(i / 4), col = i % 4;
+      return (3 - row) * 4 + col;
+    }
+    return ((note % count) + count) % count;
+  }
+  const midiHeld = new Map();
+  function padMidi(m) {
+    const pads = $$("#padGrid .pad:not(.add)");
+    if (m.on) {
+      if (!pads.length) return;
+      const b = pads[midiIndex(m.num, pads.length)];
+      if (!b) return;
+      midiHeld.set(m.num, b);
+      b._down = true; b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 90);
+      padDown(b);
+    } else {
+      const b = midiHeld.get(m.num);
+      if (b) { midiHeld.delete(m.num); padUp(b); }
+    }
+  }
+
+  function onMidi(ev) {
+    const m = parseMidi(ev.data); if (!m) return;
+    midi.lastCh.set(`${m.t}:${m.num}`, m.ch);
+    if (midi.learn) { learnFrom(m); return; }
+    const [k, b] = lookup(m);
+    const act = b && actById(b.a);
+    setMon(`${m.t === "n" ? `노트 ${m.num} ${m.on ? "누름" : "뗌"}` : m.t === "c" ? `CC ${m.num} = ${m.v}` : `피치벤드 ${Math.round(m.v)}`} · ch ${m.ch + 1}` +
+      (act ? ` → ${act.label}` : ""));
+    if (!act) { if (m.t === "n" && tab !== "dj") padMidi(m); return; }
+    if (act.kind === "knob") { if (m.t !== "n") knobMove(k, b, m); return; }
+    if (m.t === "p") return;
+    const down = m.t === "n" ? m.on : m.v >= 64;
+    if (m.t === "c") { if ((midi.ccDown.get(k) || false) === down) return; midi.ccDown.set(k, down); }
+    const hk = mkey(m);
+    if (down) {
+      // 노트에 연결한 DJ 버튼은 DJ 탭에서만 — 다른 탭에선 패드를 쳐요
+      if (m.t === "n" && tab !== "dj") { padMidi(m); return; }
+      midi.held.set(hk, act.id);
+      djPress(act.id, true);
+    } else if (midi.held.has(hk)) {
+      const id = midi.held.get(hk); midi.held.delete(hk);
+      djPress(id, false);
+    } else if (m.t === "n") padMidi(m);
+  }
+  window.__djMidi = onMidi; // 테스트용
+
+  function djPress(id, down) {
+    const dj = S?.player?.dj;
+    const [base, arg] = id.split(":");
+    if (id === "shift") { midi.shift = down; midiLeds(); return; }
+    if (base === "loop") {
+      const b = $(`#loopBtns [data-beats="${arg}"]`); if (!b) return;
+      if (down) { b._down = true; loopDown(b, midi.shift ? loopMode !== "roll" : loopMode === "roll"); } else loopUp(b);
+      return;
+    }
+    if (/^kill\d$/.test(id)) {
+      const i = +id[4], b = $(`[data-kill="${i}"]`);
+      if (down) {
+        b._mom = midi.shift;   // SHIFT 누른 채면 누르는 동안만
+        const on = b._mom ? true : !b.classList.contains("on");
+        b.classList.toggle("on", on); send("dj_kill", { band: i, on });
+      } else if (b._mom) { b._mom = false; b.classList.remove("on"); send("dj_kill", { band: i, on: false }); }
+      return;
+    }
+    if (!down) return;
+    if (/^cue\d$/.test(id)) {
+      const i = +id[3]; flash($$("#djCues [data-cue]")[i]);
+      send(midi.shift ? "dj_cue_clear" : "dj_cue", { i });
+      return;
+    }
+    switch (base) {
+      case "play": send("toggle_pause"); break;
+      case "next": send("skip"); break;
+      case "prev": send("previous"); break;
+      case "filter_reset": djReset(); break;
+      case "loop_off": send("dj_loop_off"); break;
+      case "loop_half": loopResize(0.5); break;
+      case "loop_double": loopResize(2); break;
+      case "roll_mode": setLoopMode(loopMode === "roll" ? "loop" : "roll"); break;
+      case "jump": beatJump(+arg); break;
+      case "trans": { const b = $(`#djTrans [data-trans="${arg}"]`); if (b) flash(b); send("dj_transition", { kind: arg }); break; }
+      case "tap": tap(); break;
+      case "bpm_half": send("dj_bpm_scale", { f: 0.5 }); break;
+      case "bpm_double": send("dj_bpm_scale", { f: 2 }); break;
+      case "rec": send(dj?.rec?.on ? "rec_stop" : "rec_start"); break;
+    }
+  }
+
+  // 노브: 절대값(0~127) 또는 상대값(끝없이 도는 엔코더). 소프트 테이크오버로 값 튐 방지.
+  function knobMove(k, b, m) {
+    const el = KNOB_EL[b.a]?.(); if (!el) return;
+    const min = +el.min, max = +el.max, span = max - min;
+    const cur = (+el.value - min) / span;
+    const st = midi.knob.get(k) || {};
+    let v;
+    if (b.rel && m.t === "c") {
+      const d = m.v === 0 || m.v === 64 ? 0 : m.v < 32 ? m.v : m.v > 96 ? m.v - 128 : m.v - 64;
+      v = Math.min(1, Math.max(0, cur + d / 100));
+    } else {
+      v = m.v / 127;
+      if (midiOpt.takeover) {
+        const moved = st.applied != null && Math.abs(st.applied - cur) > 0.02;   // 화면/다른 곳에서 값이 바뀜
+        if (!st.picked || moved) {
+          const near = Math.abs(v - cur) <= 0.04;
+          const crossed = st.last != null && (st.last - cur) * (v - cur) <= 0;
+          st.picked = near || crossed; st.applied = null;
+        }
+        st.last = v;
+        if (!st.picked) {
+          midi.knob.set(k, st);
+          const now = performance.now(), act = actById(b.a);
+          setMon(`${act.label}: 노브를 화면 위치(${Math.round(cur * 100)}%) 쪽으로 ${v < cur ? "올리면" : "내리면"} 잡혀요`);
+          if (now - (midi.hintAt.get(k) || 0) > 4000) { midi.hintAt.set(k, now); toast(`🎛️ ${act.label}: 노브를 화면 위치까지 ${v < cur ? "올리면" : "내리면"} 움직여요`); }
+          return;
+        }
+      }
+    }
+    el.value = min + v * span;
+    st.applied = (+el.value - min) / span;
+    midi.knob.set(k, st);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    clearTimeout(midi.changeT.get(el));
+    midi.changeT.set(el, setTimeout(() => el.dispatchEvent(new Event("change", { bubbles: true })), 250));
+  }
+
+  // ---- 학습
+  function learnFrom(m) {
+    const act = actById(midi.learn);
+    if (!act) { midi.learn = null; renderMidiList(); return; }
+    if (act.kind === "knob" && m.t === "n") { setMon("노브 기능이에요. 노브나 페이더를 움직여 주세요."); return; }
+    if (act.kind === "btn") {
+      if (m.t === "p") { setMon("버튼 기능이에요. 패드나 버튼을 눌러 주세요."); return; }
+      if (m.t === "n" && !m.on) return;
+      if (m.t === "c" && m.v === 0) return;
+    }
+    const k = mkey(m);
+    for (const [kk, bb] of Object.entries(midi.map)) if (bb.a === act.id || kk === k || kk === mkey(m, true)) delete midi.map[kk];
+    midi.map[k] = { a: act.id };
+    midi.learn = null;
+    if (m.t === "c") midi.ccDown.set(k, act.kind === "btn");   // 지금 누른 버튼의 떼는 신호는 무시
+    midi.knob.delete(k);
+    saveMidiMap();
+    setMon(`✓ ${act.label} ← ${describeKey(k)}`);
+    toast(`🎹 ${act.label} ← ${describeKey(k)}`, "ok");
+  }
+  function saveMidiMap() { store.set("midiMap", JSON.stringify(midi.map)); renderMidiList(); midiUi(); midiLeds(true); }
+
+  function renderMidiList() {
+    const box = $("#midiList"); if (!box) return;
+    const groups = [];
+    ACTS.forEach((a) => { let g = groups.find((x) => x.name === a.group); if (!g) groups.push(g = { name: a.group, acts: [] }); g.acts.push(a); });
+    box.innerHTML = groups.map((g) => `<div class="midi-group"><h4>${esc(g.name)}</h4>` + g.acts.map((a) => {
+      const keys = Object.keys(midi.map).filter((k) => midi.map[k].a === a.id);
+      const learning = midi.learn === a.id;
+      const cc = keys.find((k) => k.startsWith("c"));
+      return `<div class="midi-row${learning ? " learning" : ""}${keys.length ? " bound" : ""}" data-act="${esc(a.id)}">
+        <span class="lbl">${a.kind === "knob" ? "🎛️" : "🔘"} ${esc(a.label)}</span>
+        <code>${learning ? (a.kind === "knob" ? "노브를 돌려 주세요…" : "버튼을 눌러 주세요…") : keys.length ? keys.map(describeKey).join(", ") : "—"}</code>
+        ${a.kind === "knob" && cc ? `<button type="button" class="mini rel" data-rel="${esc(cc)}" title="절대: 일반 노브·페이더 / 상대: 끝없이 도는 엔코더">${midi.map[cc].rel ? "상대" : "절대"}</button>` : ""}
+        <button type="button" class="btn small" data-learn="${esc(a.id)}">${learning ? "취소" : "학습"}</button>
+        ${keys.length ? `<button type="button" class="mini" data-unbind="${esc(a.id)}" title="연결 지우기">✕</button>` : ""}
+      </div>`;
+    }).join("") + `</div>`).join("");
+  }
+  $("#midiList").addEventListener("click", (ev) => {
+    const l = ev.target.closest("[data-learn]");
+    if (l) { midi.learn = midi.learn === l.dataset.learn ? null : l.dataset.learn; renderMidiList(); if (midi.learn && !midi.acc) connectMidi(true); return; }
+    const u = ev.target.closest("[data-unbind]");
+    if (u) { for (const k of Object.keys(midi.map)) if (midi.map[k].a === u.dataset.unbind) { delete midi.map[k]; midiSendLed(k, false); } saveMidiMap(); return; }
+    const r = ev.target.closest("[data-rel]");
+    if (r && midi.map[r.dataset.rel]) { midi.map[r.dataset.rel].rel = !midi.map[r.dataset.rel].rel; midi.knob.delete(r.dataset.rel); saveMidiMap(); }
+  });
+  $("#midiDlg").addEventListener("close", () => { if (midi.learn) { midi.learn = null; renderMidiList(); } });
+
+  // ---- LED 불빛 (입력과 같은 이름의 출력 포트로만 — 윈도우 기본 신스로 소리 나는 것 방지)
+  function ledOuts() {
+    if (!midi.acc) return [];
+    const ins = [...midi.acc.inputs.values()].map((i) => i.name.replace(/^MIDIIN\d*\s*\(?|\)$/g, "").trim());
+    return [...midi.acc.outputs.values()].filter((o) => !/wavetable|microsoft gs/i.test(o.name) &&
+      ins.includes(o.name.replace(/^MIDIOUT\d*\s*\(?|\)$/g, "").trim()));
+  }
+  function ledOn(id) {
+    const p = S?.player, dj = p?.dj;
+    const [base, arg] = id.split(":");
+    if (base === "loop") return !!(dj?.loop?.on && dj.loop.beats === +arg);
+    if (/^kill\d$/.test(id)) return !!dj?.kill?.[+id[4]];
+    if (/^cue\d$/.test(id)) return dj?.cues?.[+id[3]] != null;
+    if (id === "play") return !!(p?.current && !p.paused);
+    if (id === "rec") return !!dj?.rec?.on;
+    if (id === "roll_mode") return loopMode === "roll";
+    if (id === "shift") return midi.shift;
+    return false;
+  }
+  function midiSendLed(k, on) {
+    const r = MKEY_RE.exec(k); if (!r || r[1] === "p") return;
+    const ch = r[2] === "*" ? (midi.lastCh.get(`${r[1]}:${r[3]}`) ?? 0) : +r[2];
+    const msg = [(r[1] === "n" ? 0x90 : 0xb0) | ch, +r[3], on ? 127 : 0];
+    ledOuts().forEach((o) => { try { o.send(msg); } catch {} });
+    midi.sent.set(k, on);
+  }
+  function midiLeds(force) {
+    if (!midi.acc) return;
+    if (force) midi.sent.clear();
+    for (const [k, b] of Object.entries(midi.map)) {
+      const act = actById(b.a);
+      if (!act || act.kind === "knob") continue;
+      const on = midiOpt.led && ledOn(b.a);
+      if (midi.sent.get(k) !== on) midiSendLed(k, on);
+    }
+  }
+
+  // ---- 연결
+  function midiUi() {
+    const ins = midi.acc ? [...midi.acc.inputs.values()] : [];
+    const name = ins.length ? `${ins[0].name}${ins.length > 1 ? ` 외 ${ins.length - 1}` : ""}` : "";
+    $("#midiBtn").classList.toggle("on", ins.length > 0);
+    $("#midiBtn").textContent = ins.length ? `🎹 ${name}` : "🎹 MIDI";
+    $("#djMidiBtn").classList.toggle("on", ins.length > 0);
+    const n = Object.keys(midi.map).length;
+    $("#djMidiState").textContent = (ins.length ? name : midi.acc ? "장치 없음" : "연결 안 됨") + (n ? ` · ${n}개 연결` : "");
+    $("#midiDev").textContent = ins.length ? name : midi.acc ? "장치를 꽂으면 자동으로 잡혀요" : "연결 안 됨";
+    $("#midiConnect").hidden = !!midi.acc;
+  }
+  async function connectMidi(quiet) {
+    if (!navigator.requestMIDIAccess) { toast("이 브라우저는 MIDI를 지원하지 않아요. 크롬/엣지에서 열어 주세요.", "error"); return false; }
+    try {
+      if (!midi.acc) midi.acc = await navigator.requestMIDIAccess();
+      const hook = () => {
+        const ins = [...midi.acc.inputs.values()];
+        ins.forEach((i) => { i.onmidimessage = onMidi; });
+        midiUi(); midiLeds(true);
+        return ins.length;
+      };
+      midi.acc.onstatechange = hook;
+      const n = hook();
+      store.set("midiAuto", "1");
+      if (!quiet) toast(n ? "MIDI 컨트롤러 연결됨! 🎹" : "연결된 MIDI 장치가 없어요. USB를 꽂으면 자동으로 잡혀요.", n ? "ok" : "error");
+      return true;
+    } catch (e) { toast("MIDI 권한이 거부됐어요.", "error"); return false; }
+  }
+  function openMidiDlg() { renderMidiList(); midiUi(); const d = $("#midiDlg"); if (!d.open) d.showModal(); }
+  $("#midiBtn").addEventListener("click", async () => { if (await connectMidi(tab === "dj") && tab === "dj") openMidiDlg(); });
+  $("#djMidiBtn").addEventListener("click", () => { openMidiDlg(); if (!midi.acc) connectMidi(true); });
+  $("#midiConnect").addEventListener("click", () => connectMidi());
+  $("#midiTakeover").checked = midiOpt.takeover;
+  $("#midiLed").checked = midiOpt.led;
+  $("#midiTakeover").addEventListener("change", (ev) => { midiOpt.takeover = ev.target.checked; store.set("midiTakeover", ev.target.checked ? "1" : "0"); midi.knob.clear(); });
+  $("#midiLed").addEventListener("change", (ev) => { midiOpt.led = ev.target.checked; store.set("midiLed", ev.target.checked ? "1" : "0"); midiLeds(); });
+  // 4x4 패드 컨트롤러 기본 배치 (노트 36 = 왼쪽 아래)
+  const PRESET_4X4 = { 48: "cue0", 49: "cue1", 50: "cue2", 51: "cue3", 44: "loop:1", 45: "loop:2", 46: "loop:4", 47: "loop:8",
+    40: "kill0", 41: "kill1", 42: "kill2", 43: "tap", 36: "play", 37: "trans:echo", 38: "trans:brake", 39: "shift" };
+  $("#midiPreset").addEventListener("click", () => {
+    const ids = new Set(Object.values(PRESET_4X4));
+    const clash = Object.entries(midi.map).filter(([k, b]) => ids.has(b.a) || (/^n/.test(k) && +k.split(":")[1] in PRESET_4X4));
+    if (clash.length && !confirm(`이미 연결된 ${clash.length}개를 4×4 기본 배치로 바꿀까요?`)) return;
+    clash.forEach(([k]) => delete midi.map[k]);
+    for (const [n, a] of Object.entries(PRESET_4X4)) if (actById(a)) midi.map[`n*:${n}`] = { a };
+    saveMidiMap();
+    toast("4×4 기본 배치: 위 줄 핫큐 · 루프 1/2/4/8 · KILL·TAP · 재생/에코/브레이크/SHIFT", "ok");
+  });
+  $("#midiClear").addEventListener("click", () => {
+    if (!Object.keys(midi.map).length || !confirm("MIDI 연결을 모두 지울까요?")) return;
+    Object.keys(midi.map).forEach((k) => midiSendLed(k, false));
+    midi.map = {}; midi.knob.clear(); saveMidiMap();
+  });
+  $("#midiExport").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify({ app: "discord-dj-bot", type: "midi-map", version: 1, map: midi.map }, null, 1)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "dj-midi-map.json";
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+  $("#midiImport").addEventListener("change", async (ev) => {
+    const f = ev.target.files[0]; ev.target.value = "";
+    if (!f) return;
+    try {
+      if (f.size > 200000) throw 0;
+      const j = JSON.parse(await f.text());
+      const src = j && typeof j.map === "object" ? j.map : j;
+      const out = {};
+      for (const [k, b] of Object.entries(src || {})) {
+        if (!MKEY_RE.test(k) || !b || typeof b.a !== "string" || !actById(b.a)) continue;
+        out[k] = b.rel ? { a: b.a, rel: true } : { a: b.a };
+      }
+      if (!Object.keys(out).length) throw 0;
+      Object.keys(midi.map).forEach((k) => midiSendLed(k, false));
+      midi.map = out; midi.knob.clear(); saveMidiMap();
+      toast(`🎹 MIDI 매핑 ${Object.keys(out).length}개를 불러왔어요.`, "ok");
+    } catch { toast("MIDI 매핑 파일이 아니에요.", "error"); }
+  });
+  // 전에 연결했고 권한이 이미 있으면 조용히 다시 연결
+  if (store.get("midiAuto", "0") === "1" && navigator.permissions && navigator.requestMIDIAccess) {
+    navigator.permissions.query({ name: "midi" }).then((r) => { if (r.state === "granted") connectMidi(true); }).catch(() => {});
+  }
 
   // ------------------------------------------------------------------ 테마
   function setTheme(t) {

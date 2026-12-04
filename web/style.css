@@ -411,3 +411,46 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
   .tabs { overflow-x: auto; max-width: 100%; }
 }
 .card.pads, .djdeck, .dj-block, .filter-row input, .iso-row input { min-width: 0; }
+
+/* ===================== DJ 추가: 비트 점프 · 루프 길이 · MIDI 매핑 ===================== */
+.loop-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.loop-size { display: inline-flex; gap: 6px; }
+.loop-size .btn { min-width: 42px; font-weight: 800; }
+.jump-btns { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+.jump-btns button { padding: 10px 4px; font-weight: 800; font-variant-numeric: tabular-nums; touch-action: manipulation; }
+.jump-btns button:nth-child(3) { margin-right: 10px; }
+.dj-reset { justify-self: start; }
+.midi-map { display: grid; gap: 2px; align-content: center; margin-left: auto; font-weight: 800; text-align: left; }
+.midi-map small { font-size: 11px; font-weight: 600; color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midi-map.on { border-color: #2ee66b; }
+.midi-map.on small { color: #2ee66b; }
+.midi-dlg { width: min(640px, 94vw); }
+.midi-dlg h2 small { font-size: 12px; font-weight: 600; color: var(--muted); margin-left: 6px; }
+.midi-top { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.midi-mon { flex: 1; min-width: 180px; padding: 8px 12px; border-radius: var(--ctl-radius); background: var(--panel-2); border: 1px dashed var(--line);
+  font: 600 12px/1.3 ui-monospace, Consolas, monospace; color: var(--accent); }
+.midi-help { margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
+.midi-help b { color: var(--text); }
+.midi-opts { display: grid; gap: 4px; }
+.midi-dlg .midi-opts label { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.midi-opts input { width: auto; accent-color: var(--accent); }
+.midi-tools { display: flex; flex-wrap: wrap; gap: 6px; }
+.midi-dlg .midi-import { display: inline-flex; cursor: pointer; font-weight: 600; font-size: 13px; }
+.midi-list { display: grid; gap: 12px; max-height: min(46vh, 420px); overflow: auto; padding-right: 4px; }
+.midi-group { display: grid; gap: 4px; }
+.midi-group h4 { margin: 0 0 2px; font: 800 11px/1 var(--font-display); letter-spacing: .12em; color: var(--muted); }
+.midi-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto auto auto; gap: 8px; align-items: center;
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--ctl-radius); background: var(--panel-2); font-size: 13px; }
+.midi-row .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midi-row code { font: 12px/1.2 ui-monospace, Consolas, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.midi-row.bound code { color: #2ee66b; }
+.midi-row.learning { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent); }
+.midi-row.learning code { color: var(--accent); animation: pulse 1s ease-in-out infinite; }
+.midi-row .rel { font-size: 12px; font-weight: 700; border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+@media (max-width: 640px) {
+  .jump-btns { grid-template-columns: repeat(3, 1fr); }
+  .jump-btns button:nth-child(3) { margin-right: 0; }
+  .midi-map { margin-left: 0; }
+  .midi-row { grid-template-columns: minmax(0, 1fr) auto auto auto; }
+  .midi-row code { grid-column: 1 / -1; grid-row: 2; }
+}
