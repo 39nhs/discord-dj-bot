@@ -7,6 +7,7 @@ sfx/launchpad/<키트이름>/ 폴더에 wav/mp3를 넣으면 나만의 키트가
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -355,7 +356,7 @@ class PadBank:
                 for k in BUILTIN_KITS.values()]
         for i, (name, files) in enumerate(self.user_kits().items()):
             kits.append({"key": f"user:{name}", "label": name, "emoji": "📁", "hue": (i * 67 + 170) % 360,
-                         "pads": [p.stem[:24] for p in files]})
+                         "pads": [(re.sub(r"^\d+[\s._-]*", "", p.stem) or p.stem)[:24] for p in files]})
         return kits
 
     # ---- 렌더링 ----
