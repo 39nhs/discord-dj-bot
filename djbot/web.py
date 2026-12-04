@@ -1,0 +1,857 @@
+"""웹 DJ 컨트롤러: 봇 켜기/끄기 + 실시간(WebSocket) DJ 패드.
+
+브라우저 ⇄ /ws 로 JSON을 주고받는다.
+  서버 → 브라우저: {"t": "hello"|"state"|"search"|"toast"|"logs", ...}
+  브라우저 → 서버: {"op": "...", ...}
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from pathlib import Path
+from typing import Any
+
+import discord
+from aiohttp import WSMsgType, web
+
+from .config import ROOT, Config, set_env_value
+from .effects import BUILTIN_SCENES, EQ_LABELS, EQ_PRESETS, FX, SCENE_LABELS, EffectState
+from .launchpad import BUILTIN_KITS, PadBank
+from .player import BUILTIN_SFX, GuildPlayer
+from .sources import ResolveError, Track
+from .storage import Store
+
+log = logging.getLogger("djbot.web")
+
+WEB_DIR = ROOT / "web"
+COOKIE = "djkey"
+PRESET_NAME_RE = re.compile(r"^[\w가-힣 \-]{1,32}$")
+TOKEN_RE = re.compile(r"^[\w-]{20,}\.[\w-]{4,}\.[\w-]{20,}$")
+
+
+class OpError(Exception):
+    pass
+
+
+# ====================================================================== 로그 버퍼
+class LogBuffer(logging.Handler):
+    def __init__(self, size: int = 300) -> None:
+        super().__init__(level=logging.INFO)
+        self.lines: collections.deque[tuple[int, str, str]] = collections.deque(maxlen=size)
+        self.seq = 0
+        self.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.seq += 1
+            self.lines.append((self.seq, record.levelname, self.format(record)))
+        except Exception:
+            pass
+
+    def since(self, seq: int) -> list[tuple[int, str, str]]:
+        return [x for x in self.lines if x[0] > seq]
+
+
+# ====================================================================== 봇 실행기
+class BotRunner:
+    """디스코드 봇을 켜고 끈다. 끈 뒤 다시 켜면 새 클라이언트를 만든다."""
+
+    def __init__(self) -> None:
+        self.cfg = Config.load()
+        self.store = Store(self.cfg.data_dir / "guilds.json")
+        self.pads = PadBank(self.cfg.ffmpeg, self.cfg.sfx_dir / "launchpad")
+        (self.cfg.sfx_dir / "launchpad").mkdir(exist_ok=True)
+        self.pads.warm(next(iter(BUILTIN_KITS)))
+        self.bot = None
+        self.task: asyncio.Task | None = None
+        self.status = "offline"  # offline | starting | online | stopping | error
+        self.error: str | None = None
+
+    @property
+    def has_token(self) -> bool:
+        return bool(os.getenv("DISCORD_TOKEN", "").strip())
+
+    def _ready(self, _bot) -> None:
+        self.status = "online"
+        self.error = None
+
+    async def start(self) -> None:
+        from .client import DJBot
+
+        if self.status in ("starting", "online", "stopping"):
+            return
+        self.cfg = Config.load()
+        if not self.cfg.token:
+            self.status, self.error = "error", "봇 토큰이 없어요. 설정에서 토큰을 넣어 주세요."
+            return
+        self.status, self.error = "starting", None
+        bot = DJBot(self.cfg, self.store, self._ready, self.pads)
+        self.bot = bot
+        self.task = asyncio.create_task(self._run(bot, self.cfg.token))
+
+    async def _run(self, bot, token: str) -> None:
+        err = None
+        try:
+            await bot.start(token)
+        except discord.LoginFailure:
+            err = "토큰이 올바르지 않아요. 개발자 포털에서 Reset Token 후 다시 넣어 주세요."
+        except discord.PrivilegedIntentsRequired:
+            err = "개발자 포털에서 필요한 인텐트가 꺼져 있어요."
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # 네트워크 등
+            log.exception("봇 실행 오류")
+            err = f"{type(e).__name__}: {e}"
+        finally:
+            if not bot.is_closed():
+                try:
+                    await bot.close()
+                except Exception:
+                    pass
+            if self.bot is bot:
+                self.bot = None
+                self.status = "error" if err else "offline"
+                self.error = err
+                log.info("봇 꺼짐%s", f" ({err})" if err else "")
+
+    async def stop(self) -> None:
+        bot, task = self.bot, self.task
+        if bot is None:
+            return
+        self.status = "stopping"
+        try:
+            await bot.shutdown()
+        except Exception:
+            log.exception("봇 종료 오류")
+        if task:
+            try:
+                await asyncio.wait_for(task, 10)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+        self.bot = None
+        self.status = "offline"
+
+
+# ====================================================================== 직렬화
+def track_dict(t: Track) -> dict:
+    return {
+        "qid": str(id(t)), "title": t.title, "author": t.author, "duration": t.duration,
+        "thumb": t.thumbnail, "link": t.link, "live": t.is_live, "source": t.source,
+    }
+
+
+def catalog() -> dict:
+    return {
+        "fx": [{"key": f.key, "label": f.label, "emoji": f.emoji, "desc": f.desc, "rate": f.tempo != 1.0}
+               for f in FX.values()],
+        "scenes": [{"key": k, "label": v} for k, v in SCENE_LABELS.items()],
+        "eq_labels": EQ_LABELS,
+        "eq_presets": {k: v for k, v in EQ_PRESETS.items()},
+    }
+
+
+class Conn:
+    def __init__(self, ws: web.WebSocketResponse) -> None:
+        self.ws = ws
+        self.guild_id: int | None = None
+        self.last_key = ""
+        self.last_sent = 0.0
+        self.log_seq = 0
+        self.search: list[Track] = []
+        self.trusted = False  # 같은 기기 또는 HTTPS 접속 (토큰 변경 허용)
+        self.lock = asyncio.Lock()
+
+
+# ====================================================================== 웹 서버
+class WebServer:
+    def __init__(self, runner: BotRunner, logs: LogBuffer) -> None:
+        self.runner = runner
+        self.logs = logs
+        cfg = runner.cfg
+        self.host, self.port = cfg.web_host, cfg.web_port
+        self.key = cfg.web_password or self._load_key(cfg.data_dir)
+        self.conns: set[Conn] = set()
+        self._fails: dict[str, collections.deque] = {}
+        if self.host not in ("127.0.0.1", "localhost", "::1") and len(self.key) < 12:
+            log.warning("⚠️ 외부 접속이 열려 있는데 WEB_PASSWORD 가 짧아요 (12자 이상 권장).")
+        self._kick = asyncio.Event()
+        self._fx_pending: set[int] = set()
+        self._holds: dict[int, tuple[EffectState, list[str]]] = {}
+        self._site: web.TCPSite | None = None
+        self._loop_task: asyncio.Task | None = None
+
+    @staticmethod
+    def _load_key(data_dir: Path) -> str:
+        p = data_dir / "web_key.txt"
+        try:
+            k = p.read_text(encoding="utf-8").strip()
+            if len(k) >= 12:
+                return k
+        except FileNotFoundError:
+            pass
+        k = secrets.token_urlsafe(12)
+        p.write_text(k, encoding="utf-8")
+        return k
+
+    @property
+    def url(self) -> str:
+        host = "localhost" if self.host in ("127.0.0.1", "0.0.0.0", "::", "localhost") else self.host
+        return f"http://{host}:{self.port}/?key={self.key}"
+
+    async def start(self) -> None:
+        app = web.Application(middlewares=[self._security_headers])
+        app.router.add_get("/", self.index)
+        app.router.add_get("/ws", self.ws_handler)
+        app.router.add_get("/static/{name}", self.static)
+        self._app_runner = web.AppRunner(app, access_log=None)
+        await self._app_runner.setup()
+        self._site = web.TCPSite(self._app_runner, self.host, self.port)
+        await self._site.start()
+        self._loop_task = asyncio.create_task(self._push_loop())
+
+    async def close(self) -> None:
+        if self._loop_task:
+            self._loop_task.cancel()
+        for c in list(self.conns):
+            await c.ws.close()
+        await self._app_runner.cleanup()
+
+    # ------------------------------------------------------------------ HTTP
+    @web.middleware
+    async def _security_headers(self, request: web.Request, handler):
+        resp = await handler(request)
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Cache-Control", "no-store")
+        return resp
+
+    def _authed(self, request: web.Request) -> bool:
+        return hmac.compare_digest(request.cookies.get(COOKIE, ""), self.key)
+
+    @staticmethod
+    def _is_local(request: web.Request) -> bool:
+        return request.remote in ("127.0.0.1", "::1")
+
+    def _is_https(self, request: web.Request) -> bool:
+        # 같은 기기의 리버스 프록시(Caddy/nginx)가 붙여 준 헤더만 믿는다
+        fwd = request.headers.get("X-Forwarded-Proto", "") if self._is_local(request) else ""
+        return request.secure or fwd.lower() == "https"
+
+    def _client_ip(self, request: web.Request) -> str:
+        if self._is_local(request) and request.headers.get("X-Forwarded-For"):
+            return request.headers["X-Forwarded-For"].split(",")[0].strip()
+        return request.remote or "?"
+
+    def _too_many_fails(self, ip: str) -> bool:
+        now = time.monotonic()
+        q = self._fails.setdefault(ip, collections.deque())
+        while q and now - q[0] > 600:
+            q.popleft()
+        return len(q) >= 10
+
+    async def index(self, request: web.Request) -> web.StreamResponse:
+        key = request.query.get("key")
+        if key is not None:
+            ip = self._client_ip(request)
+            if self._too_many_fails(ip):
+                return web.Response(status=429, text="틀린 키를 너무 많이 넣었어요. 10분 뒤에 다시 해 주세요.")
+            if hmac.compare_digest(key, self.key):
+                resp = web.HTTPFound("/")
+                resp.set_cookie(COOKIE, self.key, httponly=True, samesite="Strict", max_age=60 * 60 * 24 * 365,
+                                secure=self._is_https(request))
+                raise resp
+            self._fails[ip].append(time.monotonic())
+            log.warning("웹 컨트롤러: 틀린 접속 키 (%s)", ip)
+            return web.Response(text=LOGIN_HTML.replace("{{ERR}}", "키가 맞지 않아요."), content_type="text/html")
+        if not self._authed(request):
+            return web.Response(text=LOGIN_HTML.replace("{{ERR}}", ""), content_type="text/html")
+        return web.FileResponse(WEB_DIR / "index.html")
+
+    async def static(self, request: web.Request) -> web.StreamResponse:
+        name = request.match_info["name"]
+        if not re.fullmatch(r"[\w.-]+\.(js|css|svg|png)", name):
+            raise web.HTTPNotFound()
+        p = WEB_DIR / name
+        if not p.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(p)
+
+    def _origin_ok(self, request: web.Request) -> bool:
+        origin = request.headers.get("Origin")
+        if not origin:
+            return True
+        return origin.split("://", 1)[-1] == request.host
+
+    async def ws_handler(self, request: web.Request) -> web.StreamResponse:
+        if not self._authed(request) or not self._origin_ok(request):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024)
+        await ws.prepare(request)
+        c = Conn(ws)
+        c.trusted = self._is_local(request) or self._is_https(request)
+        self.conns.add(c)
+        try:
+            await self._send(c, {"t": "hello", "catalog": {**catalog(), "kits": self.runner.pads.catalog()}})
+            await self._push(c, force=True)
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
+                    continue
+                try:
+                    data = json.loads(msg.data)
+                    op = str(data.get("op", ""))
+                except (ValueError, AttributeError):
+                    continue
+                asyncio.create_task(self._handle(c, op, data))
+        finally:
+            self.conns.discard(c)
+        return ws
+
+    async def _send(self, c: Conn, obj: dict) -> None:
+        if c.ws.closed:
+            return
+        try:
+            await c.ws.send_str(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+        except (ConnectionError, RuntimeError):
+            pass
+
+    # ------------------------------------------------------------------ 상태 푸시
+    def kick(self) -> None:
+        self._kick.set()
+
+    async def _push_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.wait_for(self._kick.wait(), 0.25)
+            except asyncio.TimeoutError:
+                pass
+            self._kick.clear()
+            for c in list(self.conns):
+                try:
+                    await self._push(c)
+                except Exception:
+                    log.exception("상태 전송 실패")
+
+    async def _push(self, c: Conn, force: bool = False) -> None:
+        state = self.build_state(c)
+        key = json.dumps({k: v for k, v in state.items() if k != "pos"}, ensure_ascii=False, sort_keys=True,
+                         default=str)
+        now = time.monotonic()
+        if force or key != c.last_key or now - c.last_sent > 2.0:
+            c.last_key, c.last_sent = key, now
+            await self._send(c, {"t": "state", **state})
+        new_logs = self.logs.since(c.log_seq)
+        if new_logs:
+            c.log_seq = new_logs[-1][0]
+            await self._send(c, {"t": "logs", "lines": [[lv, tx] for _, lv, tx in new_logs[-100:]]})
+
+    def _bot(self):
+        b = self.runner.bot
+        return b if (b is not None and self.runner.status == "online" and b.manager) else None
+
+    def build_state(self, c: Conn) -> dict:
+        r = self.runner
+        bot = self._bot()
+        st: dict[str, Any] = {
+            "bot": {
+                "status": r.status, "error": r.error, "has_token": r.has_token,
+                "user": str(bot.user) if bot and bot.user else None,
+                "avatar": bot.user.display_avatar.url if bot and bot.user else None,
+                "invite": getattr(bot, "invite_url", None) if bot else None,
+            },
+            "guilds": [], "guild": None, "voice": [], "player": None, "pos": None,
+        }
+        if not bot:
+            return st
+        guilds = sorted(bot.guilds, key=lambda g: g.name.lower())
+        st["guilds"] = [{"id": str(g.id), "name": g.name, "icon": g.icon.url if g.icon else None} for g in guilds]
+        g = bot.get_guild(c.guild_id) if c.guild_id else None
+        if g is None and guilds:
+            # 봇이 음성 채널에 있는 서버를 우선 선택
+            playing = [x for x in guilds if bot.manager.peek(x.id) and bot.manager.peek(x.id).vc]
+            g = (playing or guilds)[0]
+            c.guild_id = g.id
+        if g is None:
+            return st
+        st["guild"] = str(g.id)
+        st["voice"] = [
+            {"id": str(ch.id), "name": ch.name,
+             "members": [m.display_name for m in ch.members if not m.bot][:12]}
+            for ch in g.voice_channels + list(g.stage_channels)
+        ]
+        p = bot.manager.peek(g.id)
+        store = r.store
+        presets = sorted(store.presets(g.id).keys())
+        sfx = {k: v[0] for k, v in BUILTIN_SFX.items()}
+        if p is None:
+            st["player"] = {
+                "connected": False, "channel": None, "current": None, "paused": False, "loading": False,
+                "tempo": 1.0, "volume": store.setting(g.id, "volume", r.cfg.default_volume),
+                "crossfade": store.setting(g.id, "crossfade", r.cfg.default_crossfade),
+                "autoplay": bool(store.setting(g.id, "autoplay", False)), "repeat": "off",
+                "sfx_volume": store.setting(g.id, "sfx_volume", 80), "queue": [], "queue_len": 0,
+                "history_len": 0, "effects": EffectState().to_dict(), "presets": presets,
+                "sfx": [{"key": k, "label": v} for k, v in sfx.items()], "holding": [],
+            }
+            return st
+        hold = self._holds.get(g.id)
+        st["player"] = {
+            "connected": bool(p.vc and p.vc.is_connected()),
+            "channel": str(p.vc.channel.id) if p.vc and p.vc.channel else None,
+            "current": track_dict(p.current) if p.current else None,
+            "paused": p.is_paused, "loading": p.loading, "tempo": p.effects.tempo(),
+            "volume": p.volume, "crossfade": p.crossfade, "autoplay": p.autoplay, "repeat": p.repeat,
+            "sfx_volume": round(p.mixer.sfx_volume * 100),
+            "queue": [track_dict(t) for t in p.queue[:100]], "queue_len": len(p.queue),
+            "history_len": len(p.history), "effects": p.effects.to_dict(), "presets": presets,
+            "sfx": [{"key": k, "label": v} for k, v in p.sfx_names().items()],
+            "holding": list(hold[1]) if hold else [],
+        }
+        st["pos"] = p.position() if p.current else None
+        return st
+
+    # ------------------------------------------------------------------ 명령 처리
+    async def _handle(self, c: Conn, op: str, d: dict) -> None:
+        fn = getattr(self, f"op_{op}", None)
+        if fn is None:
+            return
+        try:
+            async with c.lock if op in ("play", "add_result", "search") else _nullctx():
+                msg = await fn(c, d)
+            if msg:
+                await self._send(c, {"t": "toast", "level": "ok", "msg": msg})
+        except (OpError, ResolveError, ValueError) as e:
+            await self._send(c, {"t": "toast", "level": "error", "msg": str(e)})
+        except Exception as e:
+            log.exception("웹 명령 오류 (%s)", op)
+            await self._send(c, {"t": "toast", "level": "error", "msg": f"오류: {type(e).__name__}: {e}"})
+        finally:
+            self.kick()
+
+    # ---- 봇 켜고 끄기 / 설정 ----
+    async def op_ping(self, c: Conn, d: dict) -> None:
+        await self._send(c, {"t": "pong", "id": d.get("id")})
+
+    async def op_start_bot(self, c: Conn, d: dict) -> str | None:
+        await self.runner.start()
+        if self.runner.status == "error":
+            raise OpError(self.runner.error or "봇을 켤 수 없어요.")
+        return "봇을 켜는 중이에요…"
+
+    async def op_stop_bot(self, c: Conn, d: dict) -> str:
+        await self.runner.stop()
+        self._holds.clear()
+        return "봇을 껐어요."
+
+    async def op_restart_bot(self, c: Conn, d: dict) -> str:
+        await self.runner.stop()
+        await self.runner.start()
+        return "봇을 다시 켜는 중이에요…"
+
+    async def op_set_token(self, c: Conn, d: dict) -> str:
+        if not c.trusted:
+            raise OpError("인터넷(HTTP)으로 접속한 상태에서는 토큰을 바꿀 수 없어요 (도청 위험). "
+                          "봇을 켠 기기에서 직접 .env 에 넣거나, HTTPS로 접속해 주세요.")
+        token = str(d.get("token", "")).strip()
+        if token.lower().startswith("bot "):
+            token = token[4:].strip()
+        if not TOKEN_RE.match(token):
+            raise OpError("토큰 모양이 이상해요. 개발자 포털 → Bot → Reset Token 으로 받은 값을 그대로 붙여넣어 주세요.")
+        guild = str(d.get("dev_guild", "")).strip()
+        if guild and not guild.isdigit():
+            raise OpError("서버 ID는 숫자만 넣어 주세요.")
+        set_env_value("DISCORD_TOKEN", token)
+        if "dev_guild" in d:
+            set_env_value("DEV_GUILD_ID", guild)
+        await self.runner.stop()
+        await self.runner.start()
+        return "토큰을 저장했어요. 봇을 켜는 중…"
+
+    async def op_select(self, c: Conn, d: dict) -> None:
+        try:
+            c.guild_id = int(d.get("guild"))
+        except (TypeError, ValueError):
+            c.guild_id = None
+        await self._push(c, force=True)
+
+    # ---- 공통 헬퍼 ----
+    def _guild(self, c: Conn) -> discord.Guild:
+        bot = self._bot()
+        if bot is None:
+            raise OpError("봇이 꺼져 있어요. 먼저 ‘봇 켜기’를 눌러 주세요.")
+        g = bot.get_guild(c.guild_id) if c.guild_id else None
+        if g is None:
+            raise OpError("서버를 먼저 골라 주세요. (봇을 서버에 초대했는지 확인!)")
+        return g
+
+    def _player(self, c: Conn, need_vc: bool = False) -> GuildPlayer:
+        g = self._guild(c)
+        p = self._bot().manager.get(g)
+        if need_vc and (p.vc is None or not p.vc.is_connected()):
+            raise OpError("봇이 음성 채널에 없어요. 음성 채널을 골라 들어가게 해 주세요.")
+        return p
+
+    async def _ensure_voice(self, c: Conn, channel_id: Any = None) -> GuildPlayer:
+        g = self._guild(c)
+        p = self._bot().manager.get(g)
+        if p.vc and p.vc.is_connected() and not channel_id:
+            return p
+        ch = None
+        if channel_id:
+            ch = g.get_channel(int(channel_id))
+        else:  # 사람이 제일 많은 음성 채널로
+            chans = [x for x in g.voice_channels + list(g.stage_channels)
+                     if any(not m.bot for m in x.members)]
+            if chans:
+                ch = max(chans, key=lambda x: sum(not m.bot for m in x.members))
+        if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)):
+            raise OpError("들어갈 음성 채널이 없어요. 음성 채널에 먼저 들어가거나, 채널 목록에서 골라 주세요.")
+        try:
+            await p.connect(ch)
+        except asyncio.TimeoutError:
+            raise OpError("음성 채널 연결 시간이 초과됐어요. 봇에게 연결/말하기 권한이 있는지 확인해 주세요.")
+        except discord.ClientException as e:
+            raise OpError(f"음성 연결 실패: {e}")
+        if p.text_channel is None and isinstance(ch, discord.VoiceChannel):
+            p.text_channel = ch  # 음성 채널의 채팅에 DJ 패널 표시
+        return p
+
+    def _panel(self, p: GuildPlayer) -> None:
+        asyncio.create_task(p.refresh_panel())
+
+    async def _apply_soon(self, p: GuildPlayer) -> None:
+        """슬라이더를 끌 때 FFmpeg를 너무 자주 다시 띄우지 않도록 묶어서 적용."""
+        gid = p.guild.id
+        if gid in self._fx_pending:
+            return
+        self._fx_pending.add(gid)
+        try:
+            await asyncio.sleep(0.12)
+        finally:
+            self._fx_pending.discard(gid)
+        await p.apply_effects(panel=False)
+        self.kick()
+
+    @staticmethod
+    def _num(d: dict, key: str, lo: float, hi: float) -> float:
+        try:
+            v = float(d.get(key))
+        except (TypeError, ValueError):
+            raise OpError("숫자가 아니에요.")
+        if v != v:  # NaN
+            raise OpError("숫자가 아니에요.")
+        return max(lo, min(hi, v))
+
+    # ---- 음성 ----
+    async def op_join(self, c: Conn, d: dict) -> str:
+        p = await self._ensure_voice(c, d.get("channel"))
+        p._ensure_playing()
+        return f"🔊 {p.vc.channel.name} 에 들어갔어요."
+
+    async def op_leave(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        self._holds.pop(p.guild.id, None)
+        await p.disconnect()
+        return "👋 음성 채널에서 나갔어요."
+
+    # ---- 재생 ----
+    async def op_play(self, c: Conn, d: dict) -> str:
+        query = str(d.get("query", "")).strip()
+        if not query:
+            raise OpError("노래 제목이나 링크를 넣어 주세요.")
+        if len(query) > 500:
+            raise OpError("너무 길어요.")
+        bot = self._bot()
+        self._guild(c)
+        tracks, name = await bot.manager.resolver.search(query, None)
+        p = await self._ensure_voice(c)
+        pos = await p.enqueue(tracks, front=bool(d.get("front")))
+        if name or len(tracks) > 1:
+            return f"📂 {name or '재생목록'}: {len(tracks)}곡 추가"
+        return f"▶️ {tracks[0].display}" if pos == 0 else f"➕ 대기열 {pos}번: {tracks[0].display}"
+
+    async def op_search(self, c: Conn, d: dict) -> None:
+        query = str(d.get("query", "")).strip()[:200]
+        if not query:
+            raise OpError("검색어를 넣어 주세요.")
+        bot = self._bot()
+        if bot is None:
+            raise OpError("봇이 꺼져 있어요.")
+        res = await bot.manager.resolver.search_many(query, n=8)
+        c.search = res
+        await self._send(c, {"t": "search", "query": query, "results": [track_dict(t) for t in res]})
+
+    async def op_add_result(self, c: Conn, d: dict) -> str:
+        try:
+            t = c.search[int(d.get("index"))].copy()
+        except (TypeError, ValueError, IndexError):
+            raise OpError("검색 결과가 사라졌어요. 다시 검색해 주세요.")
+        p = await self._ensure_voice(c)
+        pos = await p.enqueue([t], front=bool(d.get("front")))
+        return f"▶️ {t.display}" if pos == 0 else f"➕ 대기열 {pos}번: {t.display}"
+
+    async def op_toggle_pause(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        if not p.pause():
+            p.resume()
+        self._panel(p)
+
+    async def op_skip(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        if p.current is None and not p.queue:
+            raise OpError("넘길 곡이 없어요.")
+        await p.skip()
+
+    async def op_previous(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        if not await p.previous():
+            raise OpError("이전 곡이 없어요.")
+
+    async def op_stop(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        await p.stop()
+        return "⏹️ 정지하고 대기열을 비웠어요."
+
+    async def op_seek(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        await p.seek(self._num(d, "sec", 0, 24 * 3600))
+
+    async def op_shuffle(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        p.shuffle()
+        self._panel(p)
+        return "🔀 섞었어요."
+
+    async def op_repeat(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        mode = d.get("mode")
+        if mode in ("off", "queue", "track"):
+            p.set_repeat(mode)
+        else:
+            p.cycle_repeat()
+        self._panel(p)
+
+    async def op_autoplay(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_autoplay(bool(d.get("on")))
+        self._panel(p)
+
+    async def op_volume(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_volume(int(self._num(d, "v", 0, 200)))
+        self._panel(p)
+
+    async def op_crossfade(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_crossfade(round(self._num(d, "s", 0, 12), 1))
+        self._panel(p)
+
+    async def op_sfx_volume(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_sfx_volume(int(self._num(d, "v", 0, 200)))
+
+    # ---- 대기열 ----
+    def _qindex(self, p: GuildPlayer, qid: Any) -> int:
+        for i, t in enumerate(p.queue):
+            if str(id(t)) == str(qid):
+                return i
+        raise OpError("그 곡은 대기열에 없어요.")
+
+    async def op_q_remove(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.remove(self._qindex(p, d.get("qid")))
+        self._panel(p)
+
+    async def op_q_move(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        i = self._qindex(p, d.get("qid"))
+        to = int(self._num(d, "to", 0, max(0, len(p.queue) - 1)))
+        p.move(i, to)
+        self._panel(p)
+
+    async def op_q_play(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        i = self._qindex(p, d.get("qid"))
+        p.move(i, 0)
+        if p.current is None:
+            await p.play_next()
+        else:
+            await p.skip()
+
+    async def op_q_clear(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        n = p.clear_queue()
+        self._panel(p)
+        return f"🧹 대기열 {n}곡을 비웠어요."
+
+    # ---- 이펙트 ----
+    def _fx_key(self, d: dict) -> str:
+        key = str(d.get("key", ""))
+        if key not in FX:
+            raise OpError("그런 이펙트가 없어요.")
+        return key
+
+    async def op_fx_toggle(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        key = self._fx_key(d)
+        self._holds.pop(p.guild.id, None)
+        on = d.get("on")
+        if on is None or bool(on) != (key in p.effects.active):
+            p.effects.toggle(key)
+        await self._apply_soon(p)
+
+    async def op_fx_hold(self, c: Conn, d: dict) -> None:
+        """누르고 있는 동안만 이펙트 (손을 떼면 원래 상태로)."""
+        p = self._player(c)
+        key = self._fx_key(d)
+        gid = p.guild.id
+        if not d.get("down") and gid not in self._holds:
+            if key in p.effects.active:  # 누르는 중에 다른 조작으로 홀드가 풀린 경우
+                p.effects.toggle(key)
+                await self._apply_soon(p)
+            return
+        base, held = self._holds.get(gid) or (p.effects.copy(), [])
+        if d.get("down"):
+            if key not in held:
+                held.append(key)
+        elif key in held:
+            held.remove(key)
+        if held:
+            st = base.copy()
+            for k in held:
+                if k not in st.active:
+                    st.toggle(k)
+            p.effects = st
+            self._holds[gid] = (base, held)
+        else:
+            p.effects = base
+            self._holds.pop(gid, None)
+        await self._apply_soon(p)
+
+    async def op_fx_set(self, c: Conn, d: dict) -> None:
+        """speed / pitch / bass / treble / eq 슬라이더."""
+        p = self._player(c)
+        self._holds.pop(p.guild.id, None)
+        e = p.effects
+        name = d.get("name")
+        if name == "speed":
+            e.speed = round(self._num(d, "v", 0.5, 2.0), 3)
+        elif name == "pitch":
+            e.pitch = round(self._num(d, "v", -12, 12), 2)
+        elif name == "bass":
+            e.bass = round(self._num(d, "v", -15, 15), 1)
+        elif name == "treble":
+            e.treble = round(self._num(d, "v", -15, 15), 1)
+        elif name == "eq":
+            i = int(self._num(d, "i", 0, 9))
+            e.eq[i] = round(self._num(d, "v", -12, 12), 1)
+        else:
+            raise OpError("알 수 없는 조절값이에요.")
+        await self._apply_soon(p)
+
+    async def op_eq_preset(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        gains = EQ_PRESETS.get(str(d.get("name")))
+        if gains is None:
+            raise OpError("그런 EQ 프리셋이 없어요.")
+        p.effects.eq = [float(x) for x in gains]
+        await self._apply_soon(p)
+
+    async def op_scene(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        key = str(d.get("key"))
+        if key not in BUILTIN_SCENES:
+            raise OpError("그런 씬이 없어요.")
+        self._holds.pop(p.guild.id, None)
+        p.effects = EffectState.from_dict(BUILTIN_SCENES[key])
+        await self._apply_soon(p)
+        return f"{SCENE_LABELS[key]} 씬!"
+
+    async def op_fx_reset(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        self._holds.pop(p.guild.id, None)
+        p.effects.reset()
+        await self._apply_soon(p)
+        return "🧹 원래 소리로!"
+
+    async def op_preset_save(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        name = str(d.get("name", "")).strip()
+        if not PRESET_NAME_RE.match(name):
+            raise OpError("프리셋 이름은 1~32자 한글/영문/숫자/공백/-_ 만 돼요.")
+        st = self.runner.store
+        if name not in st.presets(p.guild.id) and len(st.presets(p.guild.id)) >= 15:
+            raise OpError("프리셋은 서버당 15개까지예요.")
+        hold = self._holds.get(p.guild.id)
+        st.save_preset(p.guild.id, name, (hold[0] if hold else p.effects).to_dict())
+        return f"💾 ‘{name}’ 저장!"
+
+    async def op_preset_load(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        name = str(d.get("name", ""))
+        data = self.runner.store.presets(p.guild.id).get(name)
+        if data is None:
+            raise OpError("그런 프리셋이 없어요.")
+        self._holds.pop(p.guild.id, None)
+        p.effects = EffectState.from_dict(data)
+        await self._apply_soon(p)
+        return f"💾 ‘{name}’ 불러옴"
+
+    async def op_preset_delete(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        name = str(d.get("name", ""))
+        if not self.runner.store.delete_preset(p.guild.id, name):
+            raise OpError("그런 프리셋이 없어요.")
+        return f"🗑️ ‘{name}’ 삭제"
+
+    # ---- 런치패드 ----
+    async def op_lp(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        try:
+            idx = int(d.get("i"))
+        except (TypeError, ValueError):
+            raise OpError("패드 번호가 이상해요.")
+        await p.play_pad(str(d.get("kit", "")), idx)
+
+    async def op_lp_warm(self, c: Conn, d: dict) -> None:
+        kit = str(d.get("kit", ""))
+        if kit in BUILTIN_KITS or kit[5:] in self.runner.pads.user_kits():
+            self.runner.pads.warm(kit)
+
+    async def op_lp_rescan(self, c: Conn, d: dict) -> str:
+        self.runner.pads.clear_user()
+        await self._send(c, {"t": "kits", "kits": self.runner.pads.catalog()})
+        n = len(self.runner.pads.user_kits())
+        return f"📁 내 키트 {n}개를 찾았어요." if n else "📁 sfx/launchpad 폴더에 키트 폴더가 없어요."
+
+    # ---- 효과음 ----
+    async def op_sfx(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        p.play_sfx(str(d.get("key", "")))
+
+
+class _nullctx:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *a):
+        return False
+
+
+LOGIN_HTML = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>DJ 봇 컨트롤러</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0b12;color:#eee;
+font-family:system-ui,'Malgun Gothic',sans-serif}form{background:#17172a;padding:28px;border-radius:16px;
+width:min(360px,90vw);display:grid;gap:12px}input,button{font:inherit;padding:12px;border-radius:10px;border:1px solid #333;
+background:#0f0f1c;color:#eee}button{background:#7c5cff;border:0;font-weight:700;cursor:pointer}
+p{margin:0;color:#aaa;font-size:14px}.err{color:#ff6b8b}</style></head><body>
+<form method="get" action="/"><h2 style="margin:0">🎧 DJ 봇 컨트롤러</h2>
+<p>접속 키를 넣어 주세요. 봇을 켠 컴퓨터의 콘솔 창에 나온 주소에 들어 있어요 (<code>?key=</code> 뒤).</p>
+<p class="err">{{ERR}}</p><input name="key" placeholder="접속 키" autocomplete="current-password" required autofocus>
+<button>들어가기</button></form></body></html>"""

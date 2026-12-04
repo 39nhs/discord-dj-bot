@@ -1,0 +1,21 @@
+[Unit]
+Description=Discord DJ bot + web controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+Environment=PATH=__HOME__/.deno/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__DIR__/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+# 보안: 홈 폴더 밖은 읽기 전용
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

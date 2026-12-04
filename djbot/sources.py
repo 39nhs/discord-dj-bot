@@ -1,0 +1,349 @@
+"""유튜브(yt-dlp) / 스포티파이 링크 → 재생 가능한 Track 으로 변환."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from typing import Any
+
+import aiohttp
+import yt_dlp
+
+log = logging.getLogger(__name__)
+
+STREAM_TTL = 3 * 3600  # 유튜브 스트림 URL은 몇 시간 뒤 만료되므로 재해석
+
+
+@dataclass(eq=False)
+class Track:
+    title: str
+    url: str | None = None          # 원본 페이지 URL (유튜브/스포티파이 등)
+    query: str | None = None        # url 이 없을 때 유튜브에서 검색할 문장 (스포티파이 곡)
+    duration: float | None = None
+    author: str | None = None
+    thumbnail: str | None = None
+    source: str = "youtube"         # youtube | spotify | soundcloud | web
+    requester_id: int | None = None
+    video_id: str | None = None     # 실제로 재생한 유튜브 영상 ID (자동재생 추천용)
+    is_live: bool = False
+    stream_url: str | None = None
+    headers: dict[str, str] | None = None
+    resolved_at: float = 0.0
+
+    def copy(self) -> "Track":
+        return replace(self)
+
+    @property
+    def link(self) -> str | None:
+        if self.url:
+            return self.url
+        if self.video_id:
+            return f"https://www.youtube.com/watch?v={self.video_id}"
+        return None
+
+    @property
+    def display(self) -> str:
+        if self.author and self.author.lower() not in self.title.lower():
+            return f"{self.author} - {self.title}"
+        return self.title
+
+
+SPOTIFY_RE = re.compile(
+    r"(?:https?://open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-zA-Z]{2})?/)?|spotify:)"
+    r"(track|album|playlist|artist)[/:]([A-Za-z0-9]+)"
+)
+URL_RE = re.compile(r"^https?://", re.I)
+YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/live/)([A-Za-z0-9_-]{11})")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+class ResolveError(Exception):
+    pass
+
+
+class Resolver:
+    def __init__(self, cfg) -> None:
+        self.cfg = cfg
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ytdlp")
+        base: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "default_search": "ytsearch",
+            "socket_timeout": 15,
+            "js_runtimes": {"deno": {}, "node": {}},
+        }
+        if cfg.cookies_file:
+            base["cookiefile"] = cfg.cookies_file
+        self._flat_opts = {**base, "extract_flat": "in_playlist", "playlistend": cfg.max_playlist}
+        self._full_opts = {**base, "format": "bestaudio[acodec=opus]/bestaudio/best", "noplaylist": True}
+        self.spotify = SpotifyResolver(cfg)
+
+    async def _run(self, fn, *args):
+        return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *args)
+
+    def _extract(self, target: str, opts: dict) -> dict:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(target, download=False)
+
+    # ---------- 공개 API ----------
+    async def search(self, query: str, requester_id: int | None = None) -> tuple[list[Track], str | None]:
+        """검색어/URL → (곡 목록, 플레이리스트 이름)."""
+        query = query.strip()
+        m = SPOTIFY_RE.search(query)
+        if m:
+            tracks, name = await self.spotify.resolve(m.group(1), m.group(2))
+            for t in tracks:
+                t.requester_id = requester_id
+            return tracks, name
+
+        target = query if URL_RE.match(query) else f"ytsearch1:{query}"
+        try:
+            info = await self._run(self._extract, target, self._flat_opts)
+        except yt_dlp.utils.DownloadError as e:
+            raise ResolveError(_clean_err(e)) from e
+        if not info:
+            raise ResolveError("결과가 없어요.")
+
+        if "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            tracks = [t for t in (self._from_info(e, requester_id) for e in entries) if t]
+            if not tracks:
+                raise ResolveError("검색 결과가 없어요.")
+            is_search = info.get("extractor_key", "").lower().endswith("search") or target.startswith("ytsearch")
+            name = None if is_search else info.get("title")
+            return tracks[: self.cfg.max_playlist], name
+        t = self._from_info(info, requester_id)
+        if not t:
+            raise ResolveError("재생할 수 없는 링크예요.")
+        self._apply_stream(t, info)
+        return [t], None
+
+    async def search_many(self, query: str, n: int = 5) -> list[Track]:
+        info = await self._run(self._extract, f"ytsearch{n}:{query}", self._flat_opts)
+        return [t for t in (self._from_info(e, None) for e in (info or {}).get("entries") or [] if e) if t]
+
+    async def ensure_stream(self, track: Track) -> None:
+        """재생 직전에 실제 오디오 스트림 URL을 얻는다."""
+        if track.stream_url and time.time() - track.resolved_at < STREAM_TTL:
+            return
+        if track.video_id:
+            target = f"https://www.youtube.com/watch?v={track.video_id}"
+        elif track.source == "spotify" or not track.url:
+            target = f"ytsearch1:{track.query or track.title}"
+        else:
+            target = track.url
+        try:
+            info = await self._run(self._extract, target, self._full_opts)
+        except yt_dlp.utils.DownloadError as e:
+            raise ResolveError(_clean_err(e)) from e
+        if info and "entries" in info:
+            entries = [e for e in info["entries"] if e]
+            if not entries:
+                raise ResolveError(f"유튜브에서 `{track.query or track.title}` 을(를) 못 찾았어요.")
+            info = entries[0]
+        if not info or not info.get("url"):
+            raise ResolveError("오디오 스트림을 찾지 못했어요.")
+        self._apply_stream(track, info)
+
+    async def related(self, track: Track, exclude: set[str], n: int = 5) -> list[Track]:
+        """자동재생: 유튜브 믹스(RD) 재생목록에서 비슷한 곡 가져오기."""
+        vid = track.video_id
+        if not vid:
+            return []
+        url = f"https://www.youtube.com/watch?v={vid}&list=RD{vid}"
+        opts = {**self._flat_opts, "playlistend": 25, "noplaylist": False}
+        try:
+            info = await self._run(self._extract, url, opts)
+        except Exception:
+            return []
+        out = []
+        for e in (info or {}).get("entries") or []:
+            t = self._from_info(e, None) if e else None
+            if t and t.video_id and t.video_id not in exclude:
+                out.append(t)
+                exclude.add(t.video_id)
+            if len(out) >= n:
+                break
+        return out
+
+    # ---------- 내부 ----------
+    @staticmethod
+    def _from_info(e: dict, requester_id: int | None) -> Track | None:
+        url = e.get("webpage_url") or e.get("url")
+        title = e.get("title") or url
+        if not url or not title:
+            return None
+        ie = (e.get("ie_key") or e.get("extractor_key") or "").lower()
+        vid = None
+        if "youtube" in ie or "youtu" in url:
+            vid = e.get("id") if e.get("id") and len(str(e.get("id"))) == 11 else None
+            if not vid:
+                m = YT_ID_RE.search(url)
+                vid = m.group(1) if m else None
+            if vid:
+                url = f"https://www.youtube.com/watch?v={vid}"
+        thumbs = e.get("thumbnails") or []
+        thumb = e.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None)
+        if not thumb and vid:
+            thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+        source = "youtube" if vid else ("soundcloud" if "soundcloud" in ie else "web")
+        return Track(
+            title=title,
+            url=url,
+            duration=float(e["duration"]) if e.get("duration") else None,
+            author=e.get("uploader") or e.get("channel") or e.get("artist"),
+            thumbnail=thumb,
+            source=source,
+            requester_id=requester_id,
+            video_id=vid,
+            is_live=bool(e.get("is_live") or e.get("live_status") == "is_live"),
+        )
+
+    @staticmethod
+    def _apply_stream(t: Track, info: dict) -> None:
+        if not info.get("url"):
+            return
+        t.stream_url = info["url"]
+        t.headers = info.get("http_headers")
+        t.resolved_at = time.time()
+        if info.get("duration"):
+            t.duration = float(info["duration"])
+        t.is_live = bool(info.get("is_live"))
+        if t.is_live:
+            t.duration = None
+        if info.get("extractor_key", "").lower().startswith("youtube") and info.get("id"):
+            t.video_id = info["id"]
+        if not t.thumbnail:
+            t.thumbnail = info.get("thumbnail")
+        if t.source != "spotify":
+            t.author = t.author or info.get("uploader") or info.get("channel")
+
+
+def _clean_err(e: Exception) -> str:
+    msg = str(e).replace("ERROR: ", "")
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
+    if "Sign in to confirm" in msg:
+        return "유튜브가 봇 확인을 요구해요. .env 의 YTDLP_COOKIES 에 쿠키 파일을 지정해 보세요."
+    return msg[:300]
+
+
+class SpotifyResolver:
+    """스포티파이 곡 정보만 가져오고, 실제 소리는 유튜브에서 같은 곡을 찾아 재생한다.
+    (스포티파이 음원은 DRM 때문에 직접 스트리밍 불가)
+
+    SPOTIFY_CLIENT_ID/SECRET 이 있으면 공식 API, 없으면 공개 임베드 페이지를 읽는다.
+    """
+
+    def __init__(self, cfg) -> None:
+        self.cfg = cfg
+        self.sp = None
+        if cfg.spotify_id and cfg.spotify_secret:
+            try:
+                import spotipy
+                from spotipy.oauth2 import SpotifyClientCredentials
+
+                self.sp = spotipy.Spotify(
+                    auth_manager=SpotifyClientCredentials(cfg.spotify_id, cfg.spotify_secret),
+                    requests_timeout=10, retries=2,
+                )
+            except Exception:
+                log.exception("Spotify API 초기화 실패 — 임베드 방식으로 대체")
+
+    async def resolve(self, kind: str, sid: str) -> tuple[list[Track], str | None]:
+        if self.sp is not None:
+            try:
+                return await asyncio.get_running_loop().run_in_executor(None, self._api, kind, sid)
+            except Exception as e:
+                log.warning("Spotify API 실패(%s) — 임베드로 재시도", e)
+        return await self._embed(kind, sid)
+
+    def _mk(self, name: str, artists: str, dur_ms: int | None, sid: str | None, image: str | None) -> Track:
+        artists = (artists or "").replace("\xa0", " ").strip()
+        return Track(
+            title=name,
+            author=artists or None,
+            query=f"{artists} - {name} audio" if artists else f"{name} audio",
+            duration=(dur_ms / 1000) if dur_ms else None,
+            url=f"https://open.spotify.com/track/{sid}" if sid else None,
+            thumbnail=image,
+            source="spotify",
+        )
+
+    def _api(self, kind: str, sid: str) -> tuple[list[Track], str | None]:
+        sp = self.sp
+        limit = self.cfg.max_playlist
+
+        def from_item(t: dict, image: str | None = None) -> Track | None:
+            if not t or not t.get("name"):
+                return None
+            artists = ", ".join(a["name"] for a in t.get("artists", []) if a.get("name"))
+            imgs = (t.get("album") or {}).get("images") or []
+            return self._mk(t["name"], artists, t.get("duration_ms"), t.get("id"), imgs[0]["url"] if imgs else image)
+
+        if kind == "track":
+            t = from_item(sp.track(sid))
+            return ([t] if t else []), None
+        if kind == "album":
+            alb = sp.album(sid)
+            image = (alb.get("images") or [{}])[0].get("url")
+            items, page = [], alb["tracks"]
+            while page and len(items) < limit:
+                items += page["items"]
+                page = sp.next(page) if page.get("next") else None
+            return [x for x in (from_item(i, image) for i in items[:limit]) if x], alb.get("name")
+        if kind == "playlist":
+            pl = sp.playlist(sid, fields="name")
+            page = sp.playlist_items(sid, additional_types=("track",))
+            items = []
+            while page and len(items) < limit:
+                items += [i.get("track") or i.get("item") for i in page["items"]]
+                page = sp.next(page) if page.get("next") else None
+            return [x for x in (from_item(i) for i in items[:limit]) if x], pl.get("name")
+        if kind == "artist":
+            res = sp.artist_top_tracks(sid)
+            name = sp.artist(sid).get("name")
+            return [x for x in (from_item(i) for i in res.get("tracks", [])) if x], f"{name} 인기곡"
+        return [], None
+
+    async def _embed(self, kind: str, sid: str) -> tuple[list[Track], str | None]:
+        url = f"https://open.spotify.com/embed/{kind}/{sid}"
+        async with aiohttp.ClientSession(headers={"User-Agent": UA}) as s:
+            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    raise ResolveError(f"스포티파이 정보를 가져오지 못했어요 (HTTP {r.status}).")
+                html = await r.text()
+        m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.+?)</script>', html, re.S)
+        if not m:
+            raise ResolveError("스포티파이 페이지 형식이 바뀌었어요. .env 에 SPOTIFY_CLIENT_ID/SECRET 을 넣어주세요.")
+        data = json.loads(m.group(1))
+        ent = _dig(data, "props", "pageProps", "state", "data", "entity") or {}
+        image = None
+        imgs = _dig(ent, "visualIdentity", "image") or ent.get("coverArt", {}).get("sources") or []
+        if imgs:
+            image = imgs[-1].get("url")
+        if kind == "track":
+            artists = ", ".join(a.get("name", "") for a in ent.get("artists", []))
+            t = self._mk(ent.get("name") or ent.get("title", "?"), artists, ent.get("duration"), sid, image)
+            return [t], None
+        out = []
+        for it in (ent.get("trackList") or [])[: self.cfg.max_playlist]:
+            uri = it.get("uri", "")
+            tid = uri.split(":")[-1] if uri.startswith("spotify:track:") else None
+            out.append(self._mk(it.get("title", "?"), it.get("subtitle", ""), it.get("duration"), tid, image))
+        if not out:
+            raise ResolveError("스포티파이 목록이 비어 있어요.")
+        return out, ent.get("name") or ent.get("title")
+
+
+def _dig(d: Any, *keys: str) -> Any:
+    for k in keys:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d

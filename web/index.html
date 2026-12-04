@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="ko" data-theme="neon">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>DJ 봇 컨트롤러</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="bg-deco" aria-hidden="true"></div>
+
+<header class="top">
+  <div class="brand"><span class="brand-mark">◉</span> DJ<b>·</b>BOT</div>
+
+  <div class="botctl">
+    <span id="botStatus" class="pill"><i></i><span>연결 중…</span></span>
+    <button id="botPower" class="btn power" type="button">봇 켜기</button>
+  </div>
+
+  <label class="guild">
+    <span class="sr">서버</span>
+    <select id="guildSel" disabled><option>서버 없음</option></select>
+  </label>
+
+  <div class="theme-pick" role="radiogroup" aria-label="스타일">
+    <button type="button" data-theme-btn="neon" title="네온 클럽"></button>
+    <button type="button" data-theme-btn="pro" title="CDJ 프로"></button>
+    <button type="button" data-theme-btn="retro" title="레트로 웨이브"></button>
+    <button type="button" data-theme-btn="pastel" title="파스텔"></button>
+    <button type="button" data-theme-btn="mono" title="미니멀"></button>
+  </div>
+
+  <button id="openSettings" class="btn ghost icon" type="button" title="설정">⚙</button>
+</header>
+
+<div id="netBanner" class="net-banner" hidden>컨트롤러와 연결이 끊겼어요. 다시 연결하는 중…</div>
+
+<main class="layout">
+  <!-- ===== 덱 (지금 재생) ===== -->
+  <section class="card deck">
+    <div class="deck-top">
+      <div class="platter" id="platter">
+        <div class="vinyl" id="vinyl"><img id="cover" alt=""><span class="spindle"></span></div>
+      </div>
+      <div class="meta">
+        <div class="kicker" id="npState">대기 중</div>
+        <a class="title" id="npTitle" target="_blank" rel="noopener">아직 아무 곡도 없어요</a>
+        <div class="author" id="npAuthor">아래에서 노래를 검색하거나 링크를 넣어 보세요</div>
+        <div class="tags" id="npTags"></div>
+      </div>
+    </div>
+
+    <div class="progress" id="progress" role="slider" aria-label="재생 위치" tabindex="0">
+      <div class="bar"><div class="fill" id="progFill"></div><div class="knob" id="progKnob"></div></div>
+      <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
+    </div>
+
+    <div class="transport">
+      <button class="tbtn" data-op="previous" title="이전 곡">⏮</button>
+      <button class="tbtn big" id="playBtn" data-op="toggle_pause" title="재생/일시정지 (Space)">▶</button>
+      <button class="tbtn" data-op="skip" title="다음 곡">⏭</button>
+      <button class="tbtn" data-op="stop" title="정지">⏹</button>
+    </div>
+
+    <div class="faders">
+      <label class="fader">
+        <span>볼륨 <b id="volVal">70%</b></span>
+        <input type="range" id="vol" min="0" max="200" step="1" value="70" data-send="volume" data-arg="v">
+      </label>
+      <label class="fader">
+        <span>크로스페이드 <b id="xfVal">끔</b></span>
+        <input type="range" id="xf" min="0" max="12" step="0.5" value="0" data-send="crossfade" data-arg="s">
+      </label>
+    </div>
+  </section>
+
+  <!-- ===== 곡 추가 ===== -->
+  <section class="card add">
+    <form id="addForm" class="addbar" autocomplete="off">
+      <input id="q" type="text" placeholder="노래 제목, 유튜브·스포티파이 링크" aria-label="노래 검색 또는 링크">
+      <button class="btn accent" type="submit" data-mode="play">재생</button>
+      <button class="btn" type="button" id="playNext" title="지금 곡 다음에">다음에</button>
+      <button class="btn" type="button" id="searchBtn">검색</button>
+    </form>
+    <ul id="results" class="results" hidden></ul>
+  </section>
+
+  <!-- ===== 패드 ===== -->
+  <section class="card pads">
+    <div class="pads-head">
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="fx" class="on">이펙트</button>
+        <button role="tab" data-tab="lp">런치패드</button>
+        <button role="tab" data-tab="scene">씬</button>
+        <button role="tab" data-tab="sfx">효과음</button>
+        <button role="tab" data-tab="preset">내 프리셋</button>
+      </div>
+      <div class="pad-opts">
+        <div class="seg" id="modeSeg" title="토글: 누를 때마다 켜고 끔 · 홀드: 누르고 있는 동안만">
+          <button data-mode="latch" class="on">토글</button>
+          <button data-mode="hold">홀드</button>
+        </div>
+        <div class="seg" id="sizeSeg" title="패드 크기">
+          <button data-size="s">S</button>
+          <button data-size="m" class="on">M</button>
+          <button data-size="l">L</button>
+        </div>
+        <button class="btn ghost small" id="midiBtn" type="button" title="USB 패드 컨트롤러(런치패드 등) 연결">🎹 MIDI</button>
+        <button class="btn ghost small" data-op="fx_reset" type="button">원래 소리</button>
+      </div>
+    </div>
+    <div id="kitBar" class="kitbar" hidden></div>
+    <div id="padGrid" class="pad-grid size-m"></div>
+    <p class="hint" id="padHint">키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지</p>
+  </section>
+
+  <!-- ===== 믹서 ===== -->
+  <section class="card mixer">
+    <h2>믹서</h2>
+    <div class="knobs">
+      <label class="knob-row"><span>속도</span>
+        <input type="range" min="0.5" max="2" step="0.05" value="1" data-fx="speed"><b data-fxval="speed">1.00x</b>
+        <button class="mini" data-fxreset="speed" data-def="1" title="되돌리기">↺</button></label>
+      <label class="knob-row"><span>피치</span>
+        <input type="range" min="-12" max="12" step="0.5" value="0" data-fx="pitch"><b data-fxval="pitch">0</b>
+        <button class="mini" data-fxreset="pitch" data-def="0" title="되돌리기">↺</button></label>
+      <label class="knob-row"><span>베이스</span>
+        <input type="range" min="-15" max="15" step="0.5" value="0" data-fx="bass"><b data-fxval="bass">0dB</b>
+        <button class="mini" data-fxreset="bass" data-def="0" title="되돌리기">↺</button></label>
+      <label class="knob-row"><span>트레블</span>
+        <input type="range" min="-15" max="15" step="0.5" value="0" data-fx="treble"><b data-fxval="treble">0dB</b>
+        <button class="mini" data-fxreset="treble" data-def="0" title="되돌리기">↺</button></label>
+    </div>
+    <div class="eq" id="eq"></div>
+    <div class="chips" id="eqPresets"></div>
+  </section>
+
+  <!-- ===== 대기열 ===== -->
+  <section class="card queue">
+    <div class="queue-head">
+      <h2>대기열 <small id="qCount">0곡</small></h2>
+      <div class="queue-btns">
+        <button class="btn small" data-op="shuffle" type="button" title="섞기">🔀 섞기</button>
+        <button class="btn small" id="repeatBtn" type="button" title="반복">➡️ 반복 끔</button>
+        <button class="btn small" id="autoBtn" type="button" title="대기열이 끝나면 비슷한 곡 자동 추가">♾️ 자동재생</button>
+        <button class="btn small ghost" data-op="q_clear" type="button">비우기</button>
+      </div>
+    </div>
+    <ol id="queue" class="qlist"></ol>
+    <p class="empty" id="qEmpty">대기열이 비어 있어요.</p>
+  </section>
+
+  <!-- ===== 음성 채널 ===== -->
+  <section class="card voice">
+    <div class="queue-head">
+      <h2>음성 채널</h2>
+      <button class="btn small ghost" data-op="leave" type="button" id="leaveBtn">나가기</button>
+    </div>
+    <ul id="voiceList" class="vlist"></ul>
+    <label class="fader sfxvol">
+      <span>효과음 볼륨 <b id="sfxVal">80%</b></span>
+      <input type="range" id="sfxVol" min="0" max="200" step="5" value="80" data-send="sfx_volume" data-arg="v">
+    </label>
+  </section>
+
+  <!-- ===== 콘솔 ===== -->
+  <details class="card console">
+    <summary>봇 로그</summary>
+    <pre id="logs"></pre>
+  </details>
+</main>
+
+<!-- ===== 설정 ===== -->
+<dialog id="settings" class="modal">
+  <form method="dialog" id="tokenForm" class="modal-body">
+    <h2>설정</h2>
+    <section class="howto">
+      <b>봇 토큰 받는 법</b>
+      <ol>
+        <li><a href="https://discord.com/developers/applications" target="_blank" rel="noopener">디스코드 개발자 포털</a> → New Application</li>
+        <li>왼쪽 <b>Bot</b> → <b>Reset Token</b> → 복사</li>
+        <li>아래에 붙여넣고 저장하면 봇이 켜져요</li>
+      </ol>
+    </section>
+    <label>봇 토큰
+      <input type="password" id="tokenIn" placeholder="MTIz...  (남에게 보여주지 마세요)" autocomplete="off">
+    </label>
+    <label>테스트 서버 ID <small>(선택 · 넣으면 슬래시 명령이 바로 생겨요)</small>
+      <input type="text" id="devGuildIn" inputmode="numeric" placeholder="예: 123456789012345678">
+    </label>
+    <div class="invite" id="inviteBox" hidden>
+      <b>봇을 서버에 초대하기</b>
+      <a id="inviteLink" target="_blank" rel="noopener">초대 링크 열기 ↗</a>
+    </div>
+    <div class="modal-actions">
+      <button class="btn ghost" value="cancel" type="submit" formnovalidate>닫기</button>
+      <button class="btn" type="button" id="restartBot">봇 다시 켜기</button>
+      <button class="btn accent" type="button" id="saveToken">저장하고 켜기</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="presetDlg" class="modal">
+  <form method="dialog" class="modal-body" id="presetForm">
+    <h2>지금 소리 저장</h2>
+    <label>프리셋 이름<input id="presetName" maxlength="32" placeholder="예: 우리방 파티" required></label>
+    <div class="modal-actions">
+      <button class="btn ghost" value="cancel" formnovalidate>취소</button>
+      <button class="btn accent" value="ok">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

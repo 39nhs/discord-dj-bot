@@ -1,0 +1,9 @@
+[Unit]
+Description=Discord DJ bot auto-update from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=DJBOT_USER=__USER__
+ExecStart=/bin/bash __DIR__/deploy/update.sh

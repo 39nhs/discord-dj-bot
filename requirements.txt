@@ -1,0 +1,7 @@
+discord.py[voice]>=2.7.0
+yt-dlp>=2025.11.12
+spotipy>=2.24.0
+python-dotenv>=1.0.0
+numpy>=1.26
+imageio-ffmpeg>=0.5.1; platform_machine != "aarch64" and platform_machine != "armv7l"
+aiohttp>=3.9
