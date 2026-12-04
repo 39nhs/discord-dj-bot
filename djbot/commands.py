@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
+from datetime import datetime
 
 import discord
 from discord import app_commands
@@ -13,7 +15,7 @@ from .effects import (BUILTIN_SCENES, EQ_BANDS, EQ_LABELS, EQ_PRESETS, FX, GENRE
                       SCENE_LABELS, EffectState,
                       fmt_time, parse_time, test_chain_with_ffmpeg, validate_custom_chain)
 from .panel import check_control, queue_embed
-from .player import TRANSITIONS, GuildPlayer, PlayerManager
+from .player import TRANSITIONS, GuildPlayer, PlayerManager, track_from_dict
 from .sources import ResolveError, Track
 
 log = logging.getLogger(__name__)
@@ -29,6 +31,37 @@ async def reply(it: discord.Interaction, content: str | None = None, *, ephemera
     else:
         await it.response.send_message(content, ephemeral=ephemeral, **kw)
 
+
+
+SONGLIST_SCOPES = [
+    app_commands.Choice(name="전부 (튼 곡 + 지금 곡 + 대기열)", value="all"),
+    app_commands.Choice(name="지금까지 튼 곡", value="played"),
+    app_commands.Choice(name="지금 곡 + 대기열", value="queue"),
+]
+
+
+def songlist_text(title: str, sections: list[tuple[str, list[Track]]]) -> tuple[str, int]:
+    """노래 목록을 텍스트 파일 내용으로 (제목 · 길이 · 링크)."""
+    out = [title, ""]
+    n = 0
+    for name, tracks in sections:
+        if not tracks:
+            continue
+        total = sum(t.duration or 0 for t in tracks)
+        out.append(f"== {name} ({len(tracks)}곡 · {fmt_time(total)}) ==")
+        for i, t in enumerate(tracks, 1):
+            out.append(f"{i}. {t.display}" + (f" ({fmt_time(t.duration)})" if t.duration else ""))
+            if t.link:
+                out.append(f"   {t.link}")
+        out.append("")
+        n += len(tracks)
+    return "\n".join(out), n
+
+
+def songlist_file(text: str, stem: str) -> discord.File:
+    name = re.sub(r"[^\w가-힣-]+", "_", stem).strip("_")[:40] or "songs"
+    data = ("﻿" + text).encode("utf-8")   # BOM: 윈도우 메모장에서도 한글이 안 깨지게
+    return discord.File(io.BytesIO(data), filename=f"{name}-{datetime.now():%Y%m%d-%H%M}.txt")
 
 EQ_CHOICES = [app_commands.Choice(name=label, value=i) for i, label in enumerate(EQ_LABELS)]
 EQ_PRESET_CHOICES = [app_commands.Choice(name=k, value=k) for k in EQ_PRESETS]
@@ -210,6 +243,30 @@ class Music(commands.Cog):
     async def queue(self, it: discord.Interaction, page: app_commands.Range[int, 1, 999] = 1) -> None:
         p = await self.player_for(it)
         await reply(it, embed=queue_embed(p, page), ephemeral=True)
+
+    @app_commands.command(name="songlist", description="노래 목록(튼 곡·지금 곡·대기열)을 링크와 함께 텍스트 파일로 받기")
+    @app_commands.describe(scope="어떤 곡들을 받을지", private="나만 보기 (기본: 채널에 올림)")
+    @app_commands.choices(scope=SONGLIST_SCOPES)
+    async def songlist(self, it: discord.Interaction, scope: app_commands.Choice[str] | None = None,
+                       private: bool = False) -> None:
+        if it.guild is None:
+            raise UserError("서버 안에서만 쓸 수 있어요.")
+        p = self.m.peek(it.guild.id)
+        sc = scope.value if scope else "all"
+        played = list(p.history) if p else []
+        now = [p.current] if p and p.current else []
+        deck = [p.side_track] if p and getattr(p, "side_track", None) else []
+        queue = list(p.queue) if p else []
+        sections = []
+        if sc in ("all", "played"):
+            sections.append(("지금까지 튼 곡 (최근 50곡)", played))
+        if sc in ("all", "queue"):
+            sections += [("지금 나오는 곡", now), ("DJ 데크에 올려 둔 곡", deck), ("대기열", queue)]
+        text, n = songlist_text(f"🎧 {it.guild.name} 노래 목록 · {datetime.now():%Y-%m-%d %H:%M}", sections)
+        if not n:
+            raise UserError("목록에 넣을 곡이 없어요. 노래를 틀거나 대기열에 넣은 뒤에 써 주세요.")
+        await reply(it, f"📄 노래 목록 {n}곡 (제목 · 길이 · 링크)", ephemeral=private,
+                    file=songlist_file(text, f"{it.guild.name}-노래목록"))
 
     @app_commands.command(name="remove", description="대기열에서 곡 빼기")
     @app_commands.describe(index="대기열 번호")
@@ -597,6 +654,17 @@ class Music(commands.Cog):
             return
         await reply(it, "\n".join(f"📂 **{n}** — {len(v)}곡" for n, v in names.items())[:1900], ephemeral=True)
 
+    @playlist.command(name="export", description="저장한 재생목록을 링크와 함께 텍스트 파일로 받기")
+    @app_commands.autocomplete(name=_pl_autocomplete)
+    async def playlist_export(self, it: discord.Interaction, name: str, private: bool = False) -> None:
+        if it.guild is None:
+            raise UserError("서버 안에서만 쓸 수 있어요.")
+        data = self.m.store.playlists(it.guild_id).get(name)
+        if not data:
+            raise UserError("그런 재생목록이 없어요.")
+        text, n = songlist_text(f"📂 재생목록: {name}", [(name, [track_from_dict(d) for d in data])])
+        await reply(it, f"📂 재생목록 **{name}** {n}곡", ephemeral=private, file=songlist_file(text, name))
+
     @playlist.command(name="delete", description="재생목록 삭제")
     @app_commands.autocomplete(name=_pl_autocomplete)
     async def playlist_delete(self, it: discord.Interaction, name: str) -> None:
@@ -614,7 +682,8 @@ class Music(commands.Cog):
             "`/playnext` 다음 곡으로 끼워넣기 · `/search` 골라서 재생\n"
             "`/skip` `/previous` `/pause` `/resume` `/stop` `/seek 1:23`"))
         e.add_field(name="📜 대기열", inline=False, value=(
-            "`/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay`"))
+            "`/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay`\n"
+            "`/songlist` 튼 곡·대기열 목록을 링크와 함께 파일로 받기 · `/playlist export` 저장한 재생목록 받기"))
         e.add_field(name="🎚️ DJ 믹싱", inline=False, value=(
             "`/crossfade 6` 곡 사이 크로스페이드 · `/volume`\n"
             "`/speed 1.2` 속도 · `/pitch 3` 음정 · `/tone bass:8 treble:-2`\n"

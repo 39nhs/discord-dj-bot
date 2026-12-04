@@ -230,14 +230,14 @@ PC에서 코드 수정 → git push → (최대 5분) → 라즈베리파이가 
 | 분류 | 명령 |
 |---|---|
 | 재생 | `/play` `/playnext` `/search` `/skip` `/previous` `/pause` `/resume` `/stop` `/seek 1:23` `/join` `/leave` |
-| 대기열 | `/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay` |
+| 대기열 | `/queue` `/remove` `/move` `/shuffle` `/clear` `/repeat` `/autoplay` `/songlist` (튼 곡·지금 곡·대기열을 링크와 함께 txt 파일로) |
 | 믹싱 | `/volume` `/crossfade 6` `/speed 1.2` `/pitch -3` `/tone bass:8 treble:-2` |
 | EQ | `/eq band` `/eq preset` `/eq show` |
 | 이펙트 | `/fx toggle` `/fx clear` `/fx list` `/scene 힙합` (장르로 검색) `/reset` |
 | 프리셋 | `/preset save` `/preset load` `/preset list` `/preset delete` |
 | 효과음 | `/sfx play` `/sfx volume` |
 | DJ 도구 | `/bpm` (보기·직접 지정) `/loop 4박` `/loop 끄기` `/transition 브레이크` |
-| 재생목록 | `/playlist save` `/playlist load` `/playlist list` `/playlist delete` |
+| 재생목록 | `/playlist save` `/playlist load` `/playlist list` `/playlist export` (txt 파일로 받기) `/playlist delete` |
 | 고급 | `/customfx set aecho=0.8:0.9:500:0.3,bass=g=6` `/customfx clear` (서버 관리 권한 필요) |
 | 기타 | `/panel` `/nowplaying` `/help` |
 
