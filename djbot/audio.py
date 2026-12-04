@@ -307,6 +307,8 @@ class Mixer(discord.AudioSource):
         self._prep_fired = False
         self._idle = 0
         self.level = 0.0  # 최근 출력 레벨 (0~1), 패널 VU 미터용
+        self.beat = None          # 런치패드 비트 루퍼 (beat.BeatLooper)
+        self.keep_alive = 0       # 이 프레임 수만큼은 조용해도 송출을 끊지 않음 (패드가 바로 나오게)
         self.read_ms = 0.0        # 프레임 하나 만드는 평균 시간(ms), 진단용
         self.read_max = 0.0
         self.slow_reads = 0
@@ -385,6 +387,10 @@ class Mixer(discord.AudioSource):
         with self.lock:
             self.sfx.append(stream)
             self._idle = 0
+
+    def keep_awake(self, sec: float) -> None:
+        """조용해도 sec초 동안은 송출을 이어 간다. 송출이 끊겼다 다시 시작되면 디스코드에서 첫 소리가 늦게/잘려 들림."""
+        self.keep_alive = max(self.keep_alive, int(sec / FRAME_SEC))
 
     def position(self) -> float:
         with self.lock:
@@ -731,6 +737,13 @@ class Mixer(discord.AudioSource):
                 s.close()
                 self.sfx.remove(s)
 
+        bl = self.beat
+        if bl is not None and bl.active:
+            f = bl.frame()
+            if f is not None:
+                out += f * self.sfx_volume
+                busy = True
+
         if self.pending is not None or self.side_pending is not None:
             busy = True
 
@@ -740,6 +753,9 @@ class Mixer(discord.AudioSource):
             if self._idle == 2:
                 for ch in self.chs:
                     ch.bus.reset()
+            if self.keep_alive > 0:
+                self.keep_alive -= 1
+                return SILENCE
             if self._idle > self.IDLE_STOP_FRAMES:
                 return b""  # 송출 중단 (다시 재생 시 플레이어가 vc.play)
             return SILENCE

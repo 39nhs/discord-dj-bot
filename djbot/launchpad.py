@@ -176,6 +176,21 @@ class Kit:
 def _kits() -> list[Kit]:
     C = chord
     kits = [
+        # 기본: 위 두 줄 드럼, 셋째 줄 베이스, 넷째 줄 코드. 베이스와 코드는 같은 세로줄끼리 맞아서
+        # (C단조 Cm–A♭–E♭–B♭ 진행) 아무 줄이나 같이 쳐도 어울린다.
+        Kit("basic", "기본 비트", "🥁", 210, (
+            kick(150, 48, 32, 6.5, 1.0, "킥", 0.55, post="lowpass=f=5000"),
+            snare(190, 15, "스네어", post="highpass=f=140,lowpass=f=9000"),
+            clap(), hat(55, "닫힌 햇", 0.2),
+            hat(8, "오픈 햇", 0.6, 6500),
+            Pad("림샷", f"0.6*(sin(2*PI*1700*t)*0.5+{NOISE()}*0.5)*{env(60)}", 0.15, "highpass=f=400"),
+            Pad("탐", f"0.85*sin(2*PI*(150*t-35*t*t))*{env(8)}", 0.6),
+            Pad("크래시", f"0.5*{NOISE()}*{env(2.0)}", 2.5, "highpass=f=4000"),
+            b808("C2", 2.5, "베이스 C", 1.2), b808("G#1", 2.5, "베이스 A♭", 1.2),
+            b808("D#2", 2.5, "베이스 E♭", 1.2), b808("A#1", 2.5, "베이스 B♭", 1.2),
+            rhodes(C("C4", "min"), "Cm"), rhodes(C("G#3", "maj"), "A♭"),
+            rhodes(C("D#4", "maj"), "E♭"), rhodes(C("A#3", "maj"), "B♭"),
+        )),
         Kit("hiphop", "붐뱁 힙합", "🎤", 28, (
             kick(150, 48, 28, 7, label="킥", post="lowpass=f=3000"), snare(200, 16, "스네어", post="highpass=f=150,lowpass=f=7000"),
             hat(50, "하이햇"), hat(7, "오픈햇", 0.7, 6000),
@@ -296,6 +311,21 @@ def _kits() -> list[Kit]:
 BUILTIN_KITS: dict[str, Kit] = {k.key: k for k in _kits()}
 
 
+def _level(label: str) -> float:
+    """패드 종류별 상대 음량 (킥 = 1)."""
+    if any(k in label for k in ("햇", "셰이커", "카바사", "탬버린", "라이드", "크래시", "트라이앵글", "브러시")):
+        return 0.42
+    if any(k in label for k in ("지직", "빗소리")):
+        return 0.3
+    if any(k in label for k in ("킥", "808", "베이스", "붐", "임팩트", "드랍")):
+        return 1.0
+    if any(k in label for k in ("스네어", "클랩", "탐", "콩가", "봉고")):
+        return 0.85
+    if any(k in label for k in ("림", "클라베", "우드블록", "카우벨", "아고고")):
+        return 0.6
+    return 0.7
+
+
 # ====================================================================== 렌더링 / 캐시
 class PadBank:
     """키트를 PCM으로 렌더링해 메모리에 보관한다 (모든 서버가 공유)."""
@@ -349,6 +379,14 @@ class PadBank:
         graph += f",afade=t=out:st={max(0.0, p.dur - fade):.3f}:d={fade:.3f},volume={p.gain},alimiter=limit=0.95:level=0"
         return base + ["-f", "lavfi", "-i", graph] + tail
 
+    @property
+    def pool(self) -> ThreadPoolExecutor:
+        return self._pool
+
+    def cached(self, kit: str, idx: int) -> bytes | None:
+        with self._lock:
+            return self._cache.get((kit, idx))
+
     def render(self, kit: str, idx: int) -> bytes:
         key = (kit, idx)
         with self._lock:
@@ -360,11 +398,11 @@ class PadBank:
         if r.returncode != 0 or not r.stdout:
             raise ValueError(f"패드 소리를 만들지 못했어요: {r.stderr.decode('utf-8', 'replace')[-200:]}")
         data = r.stdout
-        if not kit.startswith("user:"):  # 합성음은 피크를 맞춰 패드끼리 음량을 고르게
+        if not kit.startswith("user:"):  # 합성음은 피크를 맞추되, 종류별로 크기를 달리 (햇이 킥만큼 크면 시끄러움)
             a = np.frombuffer(data[: len(data) // 2 * 2], np.int16).astype(np.float32)
             peak = float(np.max(np.abs(a))) if a.size else 0.0
             if peak > 0:
-                a *= min(6.0, 0.7 * 32767 / peak)
+                a *= min(6.0, 0.75 * _level(BUILTIN_KITS[kit].pads[idx].label) * 32767 / peak)
                 data = np.clip(a, -32768, 32767).astype(np.int16).tobytes()
         pad = (-len(data)) % FRAME_BYTES
         data += b"\x00" * pad

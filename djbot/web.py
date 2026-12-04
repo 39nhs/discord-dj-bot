@@ -547,6 +547,7 @@ class WebServer:
             "scene": next((k for k, v in _SCENE_STATES.items() if v == p.effects.to_dict()), None),
             "dj": p.dj_state(),
             "voice_info": p.voice_info(),
+            "beat": p.beat_state(),
         }
         st["recordings"] = self.recordings()
         st["pos"] = p.position() if p.current else None
@@ -1008,6 +1009,62 @@ class WebServer:
         kit = str(d.get("kit", ""))
         if kit in BUILTIN_KITS or kit[5:] in self.runner.pads.user_kits():
             self.runner.pads.warm(kit)
+        bot = self._bot()
+        if bot and bot.manager and c.guild_id:
+            p = bot.manager.peek(c.guild_id)
+            if p is not None:
+                p.pad_ready()
+
+    # ---- 비트 녹음 (런치패드 루프) ----
+    async def op_beat_rec(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        b = p.beat
+        if not b.hits and not b.recording and not b.playing:
+            bpm, _src = p.dj_bpm()
+            if bpm and d.get("follow", True):
+                b.set_tempo(bpm=bpm)          # 노래가 나오고 있으면 그 BPM으로
+        on = b.toggle_record()
+        p.mixer.keep_awake(90)
+        p._ensure_playing()
+        return (f"⏺ 비트 녹음 시작 ({b.bpm:g} BPM · {b.bars}마디) — 패드를 치면 루프에 쌓여요"
+                if on else f"⏹ 녹음 멈춤 · 패드 {len(b.hits)}개가 반복 재생돼요")
+
+    async def op_beat_play(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        if not p.beat.hits and not p.beat.playing:
+            raise OpError("아직 녹음한 비트가 없어요. ⏺ 비트 녹음을 먼저 눌러 주세요.")
+        on = p.beat.toggle_play()
+        p.mixer.keep_awake(90)
+        p._ensure_playing()
+        return "▶ 비트 반복 재생" if on else "⏸ 비트 멈춤"
+
+    async def op_beat_undo(self, c: Conn, d: dict) -> str:
+        n = self._player(c, True).beat.undo()
+        return f"↶ 마지막으로 녹음한 패드 {n}개를 지웠어요." if n else "지울 게 없어요."
+
+    async def op_beat_clear(self, c: Conn, d: dict) -> str:
+        self._player(c, True).beat.clear()
+        return "🗑 비트를 모두 지웠어요."
+
+    async def op_beat_set(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        b = p.beat
+        if "bpm" in d:
+            b.set_tempo(bpm=self._num(d, "bpm", 50, 200))
+        if d.get("song_bpm"):
+            bpm, _src = p.dj_bpm()
+            if not bpm:
+                raise OpError("지금 노래의 BPM을 아직 몰라요.")
+            b.set_tempo(bpm=bpm)
+        if "bars" in d:
+            b.set_tempo(bars=int(self._num(d, "bars", 1, 8)))
+        if "quant" in d:
+            q = int(self._num(d, "quant", 0, 16))
+            b.quant = q if q in (0, 8, 16) else 16
+        if "comp" in d:
+            b.comp = self._num(d, "comp", 0, 600) / 1000
+        if "metro" in d:
+            b.metro = bool(d.get("metro"))
 
     async def op_lp_rescan(self, c: Conn, d: dict) -> str:
         self.runner.pads.clear_user()

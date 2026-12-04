@@ -113,6 +113,22 @@
       </div>
     </div>
     <div id="kitBar" class="kitbar" hidden></div>
+    <div id="beatBar" class="beatbar" hidden>
+      <div class="bb-row">
+        <button type="button" class="btn rec" id="bbRec" title="누르면 루프가 돌기 시작하고, 치는 패드가 박자에 맞춰 쌓여요 (키보드 `)">⏺ 비트 녹음</button>
+        <button type="button" class="btn" id="bbPlay" title="녹음한 비트 반복 재생 / 멈춤">▶ 반복</button>
+        <button type="button" class="btn ghost" id="bbUndo" title="마지막으로 녹음한 것만 지우기">↶</button>
+        <button type="button" class="btn ghost" id="bbClear" title="비트 전부 지우기">🗑</button>
+        <span class="bb-sep"></span>
+        <label class="bb-f">BPM <input type="number" id="bbBpm" min="50" max="200" step="1" value="90"></label>
+        <button type="button" class="chip" id="bbSong" title="지금 나오는 노래의 BPM으로 맞추기">♪ 곡 BPM</button>
+        <span class="seg" id="bbBars" title="루프 길이 (마디)"><button data-v="1">1</button><button data-v="2">2</button><button data-v="4">4</button></span><small>마디</small>
+        <span class="seg" id="bbQuant" title="박자 자동 맞춤"><button data-v="0">끔</button><button data-v="8">1/8</button><button data-v="16">1/16</button></span>
+        <label class="bb-f" title="녹음 중 박자 소리 (디스코드에도 들려요)"><input type="checkbox" id="bbMetro" checked> 메트로놈</label>
+        <label class="bb-f" title="디스코드로 듣는 소리는 늦게 들려서, 그만큼 앞당겨 기록해요. 녹음한 게 박자보다 늦게 들리면 올리고, 빠르면 내리세요.">타이밍 보정 <input type="range" id="bbComp" min="0" max="500" step="10" value="200"> <b id="bbCompV">200ms</b></label>
+      </div>
+      <div class="bb-steps" id="bbSteps"></div>
+    </div>
     <div id="padGrid" class="pad-grid size-m"></div>
     <div id="djDeck" class="djdeck" hidden>
       <div class="dj-waves" id="djWaves">

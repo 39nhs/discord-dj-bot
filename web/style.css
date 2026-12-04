@@ -270,6 +270,24 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
 [data-theme="mono"] .pad { border-color: var(--text); box-shadow: none; }
 [data-theme="mono"] .pad.on { background: #121212; color: #fff; box-shadow: none; }
 .kitbar { display: flex; gap: 6px; flex-wrap: wrap; margin: -4px 0 12px; }
+.beatbar { margin: -4px 0 12px; padding: 8px 10px; border-radius: var(--ctl-radius); background: var(--panel-2); border: 1px solid var(--line); }
+.beatbar[hidden] { display: none; }
+.bb-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.bb-row .btn { padding: 6px 10px; font-size: 13px; }
+.bb-row .btn.rec.on { background: #ff3b5c; color: #fff; border-color: transparent; animation: blink 1s infinite; }
+.bb-row .btn.on:not(.rec) { background: var(--accent); color: var(--accent-ink, #000); border-color: transparent; }
+.bb-sep { flex: 0 0 4px; }
+.bb-f { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); white-space: nowrap; }
+.bb-f input[type="number"] { width: 58px; padding: 4px 6px; }
+.bb-f input[type="range"] { width: 90px; }
+.beatbar .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.beatbar .seg button { border: 0; background: transparent; color: var(--text); padding: 4px 8px; font-size: 12px; cursor: pointer; }
+.beatbar .seg button.on { background: var(--accent); color: var(--accent-ink, #000); }
+.bb-steps { display: grid; grid-template-columns: repeat(var(--n, 32), 1fr); gap: 2px; margin-top: 8px; height: 10px; }
+.bb-steps i { border-radius: 2px; background: var(--panel); border: 1px solid var(--line); }
+.bb-steps i.beat { border-color: var(--muted); }
+.bb-steps i.hit { background: hsl(210 70% 60%); border-color: transparent; }
+.bb-steps i.now { outline: 2px solid var(--accent); outline-offset: -1px; }
 .kitbar .chip.on { background: hsl(var(--h) var(--pad-s) var(--pad-l)); color: var(--pad-ink); border-color: transparent; }
 [data-theme="mono"] .kitbar .chip.on { background: #121212; color: #fff; }
 .pad-grid.lp { grid-template-columns: repeat(4, minmax(0, 1fr)); max-width: 620px; margin: 0 auto; }

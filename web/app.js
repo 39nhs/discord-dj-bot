@@ -23,7 +23,7 @@
   let tab = store.get("tab", "fx");
   let mode = store.get("mode", "latch");
   let size = store.get("size", "m");
-  let kit = store.get("kit", "hiphop");
+  let kit = store.get("kit", "basic");
   let genre = store.get("genre", "all");
   const dragging = new Set(); // 사용자가 지금 만지고 있는 슬라이더
   const KEYS = "1234567890qwertyuiopasdfghjklzxcvbnm".split("");
@@ -97,7 +97,9 @@
       renderQueue(p);
       renderVoice(st.voice, p);
       renderDJ(p.dj, st.recordings || []);
+      renderBeat(p.beat);
     } else {
+      renderBeat(null);
       posBase = null;
       renderNow(null, true);
       renderQueue({ queue: [], queue_len: 0 });
@@ -342,7 +344,7 @@
     $("#padHint").innerHTML = isDJ
       ? `데크 A: <kbd>Z</kbd> CUE · <kbd>X</kbd> 재생 · <kbd>C</kbd> SYNC · <kbd>1</kbd>~<kbd>4</kbd> 핫큐 &nbsp;|&nbsp; 데크 B: <kbd>M</kbd> CUE · <kbd>,</kbd> 재생 · <kbd>.</kbd> SYNC · <kbd>7</kbd>~<kbd>0</kbd> 핫큐 &nbsp;|&nbsp; <kbd>←</kbd><kbd>→</kbd> 크로스페이더 · <kbd>T</kbd> 탭 · <kbd>Shift</kbd>+핫큐 = 지우기 · 노브는 끌기/휠, 더블클릭 = 처음 값 · 🎹 MIDI 매핑으로 컨트롤러도 연결돼요`
       : tab === "lp"
-      ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · 노래 위에 바로 겹쳐 나와요`
+      ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · <kbd>\`</kbd> 비트 녹음 · 녹음 중에 친 패드는 박자에 맞춰 계속 반복돼요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
   }
   function renderKitBar() {
@@ -366,6 +368,58 @@
       `<button class="chip" data-kit-rescan title="sfx/launchpad 폴더의 내 키트 다시 읽기">📁 내 키트 찾기</button>`;
   }
   function warmKit() { if (kit) send("lp_warm", { kit }); }
+  // 런치패드 화면이 열려 있는 동안은 송출을 켜 둬서 첫 패드부터 바로 나오게
+  setInterval(() => { if (tab === "lp" && !document.hidden && S?.player?.connected) warmKit(); }, 45000);
+
+  // ------------------------------------------------------------------ 비트 녹음 (런치패드 루프)
+  let BT = null, btAt = 0;
+  function renderBeat(b) {
+    BT = b; btAt = performance.now();
+    const bar = $("#beatBar");
+    bar.hidden = tab !== "lp" || !b;
+    if (!b) return;
+    $("#bbRec").classList.toggle("on", b.rec);
+    $("#bbRec").textContent = b.rec ? "⏹ 녹음 멈춤" : "⏺ 비트 녹음";
+    $("#bbPlay").classList.toggle("on", b.play && !b.rec);
+    $("#bbPlay").textContent = b.play ? "⏸ 멈춤" : "▶ 반복";
+    $("#bbPlay").disabled = !b.n && !b.play;
+    $("#bbUndo").disabled = $("#bbClear").disabled = !b.n;
+    const bpmIn = $("#bbBpm");
+    if (document.activeElement !== bpmIn) bpmIn.value = b.bpm;
+    $$("#bbBars button").forEach((x) => x.classList.toggle("on", +x.dataset.v === b.bars));
+    $$("#bbQuant button").forEach((x) => x.classList.toggle("on", +x.dataset.v === b.quant));
+    $("#bbMetro").checked = b.metro;
+    const comp = $("#bbComp");
+    if (document.activeElement !== comp) { comp.value = b.comp; $("#bbCompV").textContent = b.comp + "ms"; }
+    const steps = $("#bbSteps"), n = b.bars * 16;
+    if (steps.children.length !== n) {
+      steps.style.setProperty("--n", n);
+      steps.innerHTML = Array.from({ length: n }, (_, i) => `<i class="${i % 4 === 0 ? "beat" : ""}"></i>`).join("");
+    }
+    const hits = new Set(b.steps);
+    [...steps.children].forEach((el, i) => el.classList.toggle("hit", hits.has(i)));
+  }
+  (function beatAnim() {
+    const steps = $("#bbSteps");
+    if (BT && !$("#beatBar").hidden) {
+      const n = BT.bars * 16;
+      let cur = -1;
+      if (BT.play) cur = Math.floor((((BT.pos + (performance.now() - btAt) / 1000 / BT.len) % 1) + 1) % 1 * n);
+      [...steps.children].forEach((el, i) => el.classList.toggle("now", i === cur));
+    }
+    requestAnimationFrame(beatAnim);
+  })();
+  $("#bbRec").addEventListener("click", () => send("beat_rec"));
+  $("#bbPlay").addEventListener("click", () => send("beat_play"));
+  $("#bbUndo").addEventListener("click", () => send("beat_undo"));
+  $("#bbClear").addEventListener("click", () => { if (confirm("녹음한 비트를 모두 지울까요?")) send("beat_clear"); });
+  $("#bbSong").addEventListener("click", () => send("beat_set", { song_bpm: true }));
+  $("#bbBpm").addEventListener("change", (ev) => send("beat_set", { bpm: +ev.target.value }));
+  $("#bbBars").addEventListener("click", (ev) => { const b = ev.target.closest("[data-v]"); if (b) send("beat_set", { bars: +b.dataset.v }); });
+  $("#bbQuant").addEventListener("click", (ev) => { const b = ev.target.closest("[data-v]"); if (b) send("beat_set", { quant: +b.dataset.v }); });
+  $("#bbMetro").addEventListener("change", (ev) => send("beat_set", { metro: ev.target.checked }));
+  $("#bbComp").addEventListener("input", (ev) => { $("#bbCompV").textContent = ev.target.value + "ms"; });
+  $("#bbComp").addEventListener("change", (ev) => send("beat_set", { comp: +ev.target.value }));
   $("#kitBar").addEventListener("click", (ev) => {
     if (ev.target.closest("[data-kit-rescan]")) { send("lp_rescan"); return; }
     const g = ev.target.closest("[data-genre]");
@@ -421,6 +475,7 @@
     if (typing(ev) || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.code === "Space") { ev.preventDefault(); if (!ev.repeat) send("toggle_pause"); return; }
     if (tab === "dj") { djKey(ev, true); return; }
+    if (tab === "lp" && ev.code === "Backquote") { ev.preventDefault(); if (!ev.repeat) send("beat_rec"); return; }
     const i = keysFor().indexOf(ev.key.toLowerCase());
     if (i < 0) return;
     const b = $$("#padGrid .pad:not(.add)")[i];
@@ -440,7 +495,9 @@
   });
   window.addEventListener("blur", () => { for (const b of keyHeld.values()) padUp(b); keyHeld.clear(); });
 
-  $$(".tabs button").forEach((b) => b.addEventListener("click", () => { tab = b.dataset.tab; store.set("tab", tab); renderPads(); }));
+  $$(".tabs button").forEach((b) => b.addEventListener("click", () => { tab = b.dataset.tab; store.set("tab", tab);
+    if (tab === "lp") warmKit();
+    renderPads(); renderBeat(S?.player?.beat || null); }));
   $$("#modeSeg button").forEach((b) => b.addEventListener("click", () => { mode = b.dataset.mode; store.set("mode", mode); renderPads();
     toast(mode === "hold" ? "홀드: 패드를 누르고 있는 동안만 이펙트가 걸려요" : "토글: 누를 때마다 켜고 꺼요"); }));
   $$("#sizeSeg button").forEach((b) => b.addEventListener("click", () => { size = b.dataset.size; store.set("size", size);

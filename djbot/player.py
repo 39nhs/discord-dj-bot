@@ -18,6 +18,7 @@ import discord
 
 from . import deck
 from .audio import FRAME_SEC, Mixer, PCMStream
+from .beat import BeatLooper
 from .effects import EffectState
 from .launchpad import BufferStream, PadBank
 from .sources import Resolver, Track
@@ -111,6 +112,9 @@ class GuildPlayer:
 
         vol = self.store.setting(guild.id, "volume", self.cfg.default_volume)
         self.mixer = Mixer(self._emit, volume=vol / 100)
+        self.beat = BeatLooper()
+        self.mixer.beat = self.beat
+        self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
 
@@ -391,9 +395,14 @@ class GuildPlayer:
         asyncio.create_task(self.refresh_panel(force=True))
 
     async def _idle_disconnect(self) -> None:
-        await asyncio.sleep(self.cfg.idle_timeout)
-        if self.current is None and not self.queue:
-            await self.disconnect("💤 한동안 재생이 없어 음성 채널에서 나갔어요.")
+        while True:
+            await asyncio.sleep(self.cfg.idle_timeout)
+            # 노래는 없어도 런치패드로 놀고 있으면 나가지 않음
+            if self.beat.active or time.time() - self.last_pad < self.cfg.idle_timeout:
+                continue
+            if self.current is None and not self.queue:
+                await self.disconnect("💤 한동안 재생이 없어 음성 채널에서 나갔어요.")
+            return
 
     def _cancel_idle(self) -> None:
         if self._idle_task and not self._idle_task.done():
@@ -1173,12 +1182,26 @@ class GuildPlayer:
     async def play_pad(self, kit: str, idx: int) -> None:
         """런치패드 한 칸 치기. 메모리에 렌더링된 소리를 바로 얹는다 (최대 12개 동시, 넘치면 오래된 것부터 끊음)."""
         bank: PadBank = self.manager.pads
-        data = await self.loop.run_in_executor(None, bank.render, kit, idx)
+        data = bank.cached(kit, idx)
+        if data is None:   # 아직 안 만들어진 소리만 FFmpeg로 (전용 스레드, 곡 분석 작업과 안 겹치게)
+            data = await self.loop.run_in_executor(bank.pool, bank.render, kit, idx)
         pads = [x for x in self.mixer.sfx if isinstance(x, BufferStream)]
         for old in pads[: max(0, len(pads) - 11)]:
             old.close()
         self.mixer.play_sfx(BufferStream(data))
+        self.mixer.keep_awake(90)
+        self.beat.record_hit(data)
+        self.last_pad = time.time()
         self._ensure_playing()
+
+    def pad_ready(self) -> None:
+        """런치패드 화면을 열면 미리 송출을 켜 둔다 → 첫 패드부터 바로 나옴."""
+        if self.vc and self.vc.is_connected():
+            self.mixer.keep_awake(90)
+            self._ensure_playing()
+
+    def beat_state(self) -> dict:
+        return self.beat.state()
 
     def set_sfx_volume(self, vol: int) -> int:
         vol = max(0, min(200, int(vol)))
