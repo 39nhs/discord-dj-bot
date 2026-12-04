@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import hmac
 import json
@@ -194,6 +195,7 @@ class WebServer:
         self._site: web.TCPSite | None = None
         self._loop_task: asyncio.Task | None = None
         self._rec_cache: tuple[float, list] = (-1.0, [])
+        self._hp_sinks: dict[int, list] = {}
 
     @staticmethod
     def _load_key(data_dir: Path) -> str:
@@ -217,6 +219,7 @@ class WebServer:
         app = web.Application(middlewares=[self._security_headers])
         app.router.add_get("/", self.index)
         app.router.add_get("/ws", self.ws_handler)
+        app.router.add_get("/ws/hp", self.hp_handler)
         app.router.add_get("/static/{name}", self.static)
         app.router.add_get("/rec/{name}", self.recording)
         self._app_runner = web.AppRunner(app, access_log=None)
@@ -327,6 +330,77 @@ class WebServer:
         if not origin:
             return True
         return origin.split("://", 1)[-1] == request.host
+
+    async def hp_handler(self, request: web.Request) -> web.StreamResponse:
+        """헤드폰(미리 듣기) 오디오: 24kHz 스테레오 16bit PCM을 100ms씩 바이너리로 보냄.
+        ?guild=<id> 의 믹서에 붙는다. 여러 브라우저가 같이 들을 수 있음."""
+        if not self._authed(request) or not self._origin_ok(request):
+            raise web.HTTPForbidden()
+        bot = self._bot()
+        try:
+            gid = int(request.query.get("guild", "0"))
+        except ValueError:
+            raise web.HTTPBadRequest()
+        g = bot.get_guild(gid) if bot else None
+        if g is None:
+            raise web.HTTPNotFound()
+        p = bot.manager.get(g)
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=4096)
+        await ws.prepare(request)
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+        sinks = self._hp_sinks.setdefault(gid, [])
+        buf: list[bytes] = []
+
+        def push(b: bytes) -> None:
+            try:
+                q.put_nowait(b)
+            except asyncio.QueueFull:   # 느린 접속: 오래된 것 버림
+                try:
+                    q.get_nowait()
+                    q.put_nowait(b)
+                except (asyncio.QueueEmpty, asyncio.QueueFull):
+                    pass
+
+        def sink(b: bytes) -> None:    # 오디오 스레드에서 20ms마다
+            buf.append(b)
+            if len(buf) >= 5:
+                chunk = b"".join(buf)
+                buf.clear()
+                loop.call_soon_threadsafe(push, chunk)
+
+        sinks.append(sink)
+        self._install_hp(p, gid)
+
+        async def sender() -> None:
+            while not ws.closed:
+                data = await q.get()
+                try:
+                    await ws.send_bytes(data)
+                except (ConnectionError, RuntimeError):
+                    return
+        task = asyncio.create_task(sender())
+        try:
+            async for _ in ws:
+                pass
+        finally:
+            task.cancel()
+            if sink in sinks:
+                sinks.remove(sink)
+            self._install_hp(p, gid)
+        return ws
+
+    def _install_hp(self, p: GuildPlayer, gid: int) -> None:
+        sinks = list(self._hp_sinks.get(gid, []))
+        if not sinks:
+            p.mixer.hp_sink = None
+        elif len(sinks) == 1:
+            p.mixer.hp_sink = sinks[0]
+        else:
+            def fan(b: bytes) -> None:
+                for s in sinks:
+                    s(b)
+            p.mixer.hp_sink = fan
 
     async def ws_handler(self, request: web.Request) -> web.StreamResponse:
         if not self._authed(request) or not self._origin_ok(request):
@@ -884,7 +958,7 @@ class WebServer:
         p = self._player(c, True)
         p.play_sfx(str(d.get("key", "")))
 
-    # ---- DJ 데크 (실시간) ----
+    # ---- DJ 데크 (실시간) ---- "deck": 0 = A, 1 = B (없으면 방송 중인 데크)
     @staticmethod
     def _band(d: dict) -> int:
         try:
@@ -895,21 +969,36 @@ class WebServer:
             raise OpError("밴드 번호가 이상해요.")
         return b
 
-    async def op_dj_filter(self, c: Conn, d: dict) -> None:
+    @staticmethod
+    def _deck(p: GuildPlayer, d: dict) -> int:
+        v = d.get("deck")
+        if v is None:
+            return p.mixer.main
+        if v not in (0, 1, "0", "1", "a", "b", "A", "B"):
+            raise OpError("데크는 A 또는 B예요.")
+        return 1 if str(v).lower() in ("1", "b") else 0
+
+    def _bus(self, c: Conn, d: dict):
         p = self._player(c)
-        p.mixer.bus.set(filter=self._num(d, "v", -1, 1))
+        return p.mixer.chs[self._deck(p, d)].bus
+
+    async def op_dj_filter(self, c: Conn, d: dict) -> None:
+        self._bus(c, d).set(filter=self._num(d, "v", -1, 1))
 
     async def op_dj_iso(self, c: Conn, d: dict) -> None:
-        p = self._player(c)
-        iso = list(p.mixer.bus.iso)
+        bus = self._bus(c, d)
+        iso = list(bus.iso)
         iso[self._band(d)] = self._num(d, "v", 0, 1.5)
-        p.mixer.bus.set(iso=iso)
+        bus.set(iso=iso)
 
     async def op_dj_kill(self, c: Conn, d: dict) -> None:
-        p = self._player(c)
-        kill = list(p.mixer.bus.kill)
+        bus = self._bus(c, d)
+        kill = list(bus.kill)
         kill[self._band(d)] = bool(d.get("on"))
-        p.mixer.bus.set(kill=kill)
+        bus.set(kill=kill)
+
+    async def op_dj_reset(self, c: Conn, d: dict) -> None:
+        self._bus(c, d).set(filter=0.0, iso=[1.0, 1.0, 1.0], kill=[False, False, False])
 
     async def op_dj_loop(self, c: Conn, d: dict) -> None:
         p = self._player(c, True)
@@ -917,22 +1006,19 @@ class WebServer:
             beats = float(d.get("beats"))
         except (TypeError, ValueError):
             raise OpError("루프 길이가 이상해요.")
-        p.loop_on(beats, slip=bool(d.get("slip")))
+        p.loop_on(beats, slip=bool(d.get("slip")), side=self._deck(p, d))
 
     async def op_dj_loop_off(self, c: Conn, d: dict) -> None:
-        self._player(c).loop_off()
+        p = self._player(c)
+        p.loop_off(self._deck(p, d))
 
     async def op_dj_jump(self, c: Conn, d: dict) -> str | None:
         p = self._player(c, True)
         beats = self._num(d, "beats", -64, 64)
         if beats == 0:
             return None
-        known = await p.beat_jump(beats)
+        known = await p.beat_jump(beats, self._deck(p, d))
         return None if known else "BPM을 아직 몰라서 120 기준으로 건너뛰었어요."
-
-    async def op_dj_reset(self, c: Conn, d: dict) -> None:
-        p = self._player(c)
-        p.mixer.bus.set(filter=0.0, iso=[1.0, 1.0, 1.0], kill=[False, False, False])
 
     async def op_dj_transition(self, c: Conn, d: dict) -> str:
         p = self._player(c, True)
@@ -943,21 +1029,22 @@ class WebServer:
     async def op_dj_cue(self, c: Conn, d: dict) -> str | None:
         p = self._player(c, True)
         i = int(self._num(d, "i", 0, 3))
-        r = await p.cue(i)
+        r = await p.cue(i, self._deck(p, d))
         return f"📍 핫큐 {i + 1} 저장" if r == "set" else None
 
     async def op_dj_cue_clear(self, c: Conn, d: dict) -> str:
         p = self._player(c)
         i = int(self._num(d, "i", 0, 3))
-        p.cue_clear(i)
+        p.cue_clear(i, self._deck(p, d))
         return f"핫큐 {i + 1} 지움"
 
     async def op_dj_bpm(self, c: Conn, d: dict) -> str | None:
         p = self._player(c)
+        side = self._deck(p, d)
         if d.get("bpm") is None:
-            p.set_bpm(None)
+            p.set_bpm(None, side)
             return "BPM 자동 분석으로 되돌렸어요."
-        p.set_bpm(self._num(d, "bpm", 40, 250))
+        p.set_bpm(self._num(d, "bpm", 40, 250), side)
         return None
 
     async def op_dj_bpm_scale(self, c: Conn, d: dict) -> None:
@@ -965,7 +1052,101 @@ class WebServer:
         f = self._num(d, "f", 0.5, 2)
         if f not in (0.5, 2.0):
             raise OpError("×2 / ÷2 만 돼요.")
-        p.scale_bpm(f)
+        p.scale_bpm(f, self._deck(p, d))
+
+    # ---- DJ 테이블 ----
+    async def op_dj_load(self, c: Conn, d: dict) -> str:
+        """곡을 데크에 올리기. src: queue(대기열 qid) | search(검색 결과 번호) | query(검색어/링크)"""
+        src = str(d.get("src", ""))
+        if src == "query":
+            query = str(d.get("query", "")).strip()[:500]
+            if not query:
+                raise OpError("검색어나 링크를 넣어 주세요.")
+            p = await self._ensure_voice(c)
+            tracks, _ = await self._bot().manager.resolver.search(query, None)
+            t = tracks[0]
+        elif src == "search":
+            try:
+                t = c.search[int(d.get("index"))].copy()
+            except (TypeError, ValueError, IndexError):
+                raise OpError("검색 결과가 사라졌어요. 다시 검색해 주세요.")
+            p = await self._ensure_voice(c)
+        elif src == "queue":
+            p = await self._ensure_voice(c)
+            qid = str(d.get("qid", ""))
+            t = next((x for x in p.queue if str(id(x)) == qid), None)
+            if t is None:
+                raise OpError("대기열에서 그 곡을 못 찾았어요.")
+            p.queue.remove(t)
+            p._invalidate_next()
+        else:
+            raise OpError("어디서 곡을 가져올지 모르겠어요.")
+        side = self._deck(p, d)
+        try:
+            await p.load_deck(side, t)
+        except ValueError:
+            if src == "queue":
+                p.queue.insert(0, t)
+            raise
+        return f"💿 데크 {'AB'[side]}: {t.display}"
+
+    async def op_dj_eject(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.eject_deck(self._deck(p, d))
+
+    async def op_dj_play(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        play = d.get("play")
+        await p.deck_play(self._deck(p, d), None if play is None else bool(play))
+
+    async def op_dj_cuebtn(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        await p.deck_cue_btn(self._deck(p, d))
+
+    async def op_dj_seek(self, c: Conn, d: dict) -> None:
+        p = self._player(c, True)
+        await p.deck_seek(self._deck(p, d), self._num(d, "sec", 0, 24 * 3600))
+
+    async def op_dj_pitch(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_pitch(self._deck(p, d), self._num(d, "v", 0.75, 1.25))
+
+    async def op_dj_bend(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_bend(self._deck(p, d), self._num(d, "v", -0.12, 0.12))
+
+    async def op_dj_sync(self, c: Conn, d: dict) -> str:
+        p = self._player(c, True)
+        return p.sync(self._deck(p, d), bool(d.get("on", True)))
+
+    async def op_dj_fader(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.mixer.chs[self._deck(p, d)].fader = self._num(d, "v", 0, 1)
+
+    async def op_dj_hp(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.deck_hp(self._deck(p, d), bool(d.get("on")))
+
+    async def op_dj_xf(self, c: Conn, d: dict) -> None:
+        self._player(c).mixer.xf = self._num(d, "v", -1, 1)
+
+    async def op_dj_xf_curve(self, c: Conn, d: dict) -> None:
+        curve = str(d.get("curve", ""))
+        if curve not in ("smooth", "sharp"):
+            raise OpError("크로스페이더 곡선은 smooth / sharp 예요.")
+        self._player(c).mixer.xf_curve = curve
+
+    async def op_dj_hp_mix(self, c: Conn, d: dict) -> None:
+        self._player(c).mixer.hp_mix = self._num(d, "v", 0, 1)
+
+    async def op_dj_wave(self, c: Conn, d: dict) -> None:
+        bot = self._bot()
+        key = str(d.get("key", ""))
+        fa = bot.manager.ana_cache.get(key) if bot else None
+        if not fa:
+            return
+        await self._send(c, {"t": "wave", "key": key, "fps": fa["fps"], "dur": fa["dur"], "bpm": fa.get("bpm"),
+                             "offset": fa.get("offset"), "data": base64.b64encode(fa["wave"]).decode()})
 
     async def op_sponsorblock(self, c: Conn, d: dict) -> str:
         p = self._player(c)

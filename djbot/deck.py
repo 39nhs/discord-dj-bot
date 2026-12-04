@@ -447,3 +447,113 @@ class TrackAnalysis:
             k = key_from_chroma(self.chroma)
             if k:
                 self.key, self.camelot = k
+
+
+# ====================================================================== 곡 전체 분석 (DJ 테이블: 파형 · 비트 그리드)
+WAVE_FPS = 40               # 파형 해상도 (초당 칸 수)
+
+
+def _spec(m: np.ndarray, n: int, hop: int, chunk: int = 1500):
+    """메모리를 아끼려고 조각조각 STFT 크기를 계산 (라즈베리파이 고려)."""
+    win = np.hanning(n).astype(np.float32)
+    total = (len(m) - n) // hop + 1
+    for a in range(0, max(0, total), chunk):
+        b = min(total, a + chunk)
+        seg = m[a * hop: (b - 1) * hop + n]
+        fr = np.lib.stride_tricks.sliding_window_view(seg, n)[::hop] * win
+        yield np.abs(np.fft.rfft(fr, axis=1)).astype(np.float32)
+
+
+def _beat_comb(flux: np.ndarray, bpm: float) -> tuple[float, float]:
+    """주어진 BPM으로 박자 위치(위상)를 찾아 (점수, 위상[flux 프레임]) 반환."""
+    P = ONSET_FPS * 60.0 / bpm
+    K = int((len(flux) - 2) / P) - 1
+    if K < 8:
+        return 0.0, 0.0
+    ph = np.arange(0.0, P, 0.5)
+    idx = (ph[:, None] + np.arange(K)[None, :] * P).astype(np.int64)
+    sc = flux[idx].sum(axis=1)
+    i = int(np.argmax(sc))
+    return float(sc[i]) / K, float(ph[i])
+
+
+def full_analysis(m: np.ndarray) -> dict | None:
+    """12kHz 모노 float 신호(곡 전체) → BPM, 첫 박 위치, 키, 3밴드 파형."""
+    sr = _SR2
+    if len(m) < sr * 8:
+        return None
+    m = m.astype(np.float32)
+    # ---- 3밴드 파형 (저음 / 중음 / 고음)
+    n, hop = 1024, sr // WAVE_FPS
+    f = np.fft.rfftfreq(n, 1 / sr)
+    bands = [(f < 200), (f >= 200) & (f < 2000), (f >= 2000)]
+    lows, mids, highs = [], [], []
+    chroma_acc = None
+    for mag in _spec(m, n, hop):
+        p = mag * mag
+        lows.append(np.sqrt(p[:, bands[0]].mean(axis=1)))
+        mids.append(np.sqrt(p[:, bands[1]].mean(axis=1)))
+        highs.append(np.sqrt(p[:, bands[2]].mean(axis=1)))
+    wave = []
+    for arr in (lows, mids, highs):
+        v = np.concatenate(arr)
+        v = np.clip(v / (np.percentile(v, 99.5) + 1e-9), 0, 1)
+        wave.append((np.sqrt(v) * 255).astype(np.uint8))
+    w = np.stack(wave, axis=1)   # (프레임, 3)
+    # ---- 온셋 → BPM
+    n2, hop2 = 512, sr // int(ONSET_FPS)
+    flux_parts, low_parts, prev = [], [], None
+    lowbins = int(160 / (sr / n2)) + 1          # 킥 대역 (~160Hz 아래) → 박자 위치는 킥으로
+    for mag in _spec(m, n2, hop2, 4000):
+        S = np.log1p(mag * 0.05)
+        if prev is not None:
+            S = np.vstack([prev, S])
+        d = np.maximum(np.diff(S, axis=0), 0)
+        flux_parts.append(d.sum(axis=1))
+        low_parts.append(d[:, 1:lowbins].sum(axis=1))
+        prev = S[-1:]
+
+    def _hp(x: np.ndarray) -> np.ndarray:
+        x = x - np.convolve(x, np.ones(20) / 20, mode="same")
+        return np.maximum(x, 0)
+    flux = _hp(np.concatenate(flux_parts))
+    lowf = _hp(np.concatenate(low_parts))
+    if lowf.sum() < flux.sum() * 0.02:          # 킥이 거의 없는 곡이면 전체로
+        lowf = flux
+    res: dict = {"wave": w.tobytes(), "fps": WAVE_FPS, "dur": len(m) / sr,
+                 "bpm": None, "offset": None, "key": None, "camelot": None}
+    fz = flux - flux.mean()
+    if np.any(fz):
+        L = len(fz)
+        F = np.fft.rfft(fz, n=2 * L)
+        ac = np.fft.irfft(F * np.conj(F))[: int(2.5 * ONSET_FPS)]
+        bpm, conf = bpm_from_acf(ac / (ac[0] + 1e-9))
+        if bpm:
+            # 곡 전체에서 정밀하게 다듬기 (±0.6 BPM, 0.02 단위) → 정수 BPM에 가까우면 붙이기
+            cands = np.arange(bpm - 0.6, bpm + 0.6, 0.02)
+            scores = [(_beat_comb(flux, b)[0], b) for b in cands]
+            best = max(scores)[1]
+            r = round(best)
+            if abs(best - r) <= 0.08:
+                best = float(r)
+            _, ph = _beat_comb(lowf, best)
+            period = 60.0 / best
+            # flux j 는 STFT 프레임 j→j+1 변화 → 시간 ≈ (j+1)*hop + n/2
+            off = ((ph + 1) * hop2 + n2 / 2) / sr + 0.007   # 측정상 약 7ms 이르게 잡혀서 보정
+            res["bpm"] = round(best, 2)
+            res["offset"] = round(off % period, 4)
+            res["conf"] = round(conf, 2)
+    # ---- 키
+    acc = np.zeros(4096 // 2 + 1, np.float32)
+    cnt = 0
+    for mag in _spec(m, 4096, 2048, 600):
+        acc += mag.sum(axis=0)
+        cnt += len(mag)
+    if cnt:
+        fk = np.fft.rfftfreq(4096, 1 / sr)
+        sel = (fk >= 65) & (fk <= 2100)
+        pc = (np.round(12 * np.log2(fk[sel] / 440.0) + 69).astype(int)) % 12
+        kk = key_from_chroma(np.bincount(pc, weights=np.sqrt(acc[sel] / cnt), minlength=12))
+        if kk:
+            res["key"], res["camelot"] = kk
+    return res

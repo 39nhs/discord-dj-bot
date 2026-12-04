@@ -71,6 +71,24 @@ def track_from_dict(d: dict) -> Track:
                  source=str(d.get("source") or "youtube"), video_id=d.get("video_id"))
 
 
+def _decode_analyze(ffmpeg: str, url: str, headers: dict | None) -> dict | None:
+    """(작업 스레드) 곡 전체를 12kHz 모노로 받아 deck.full_analysis."""
+    import os
+    import subprocess
+    import numpy as np
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if url.startswith(("http://", "https://")):
+        args += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4"]
+        if headers:
+            args += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())]
+    args += ["-i", url, "-vn", "-sn", "-dn", "-t", "1200", "-ac", "1", "-ar", str(deck.SR // 4), "-f", "f32le", "pipe:1"]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=180, creationflags=flags)
+    if not r.stdout:
+        raise RuntimeError(r.stderr.decode(errors="ignore")[-200:] or "디코드 실패")
+    return deck.full_analysis(np.frombuffer(r.stdout, dtype=np.float32))
+
+
 class GuildPlayer:
     def __init__(self, manager: "PlayerManager", guild: discord.Guild) -> None:
         self.manager = manager
@@ -111,7 +129,14 @@ class GuildPlayer:
         self._ana: tuple[Track, tuple, deck.TrackAnalysis] | None = None
         self._ana_busy = False
         self._ana_last = 0.0
-        self._bpm_manual: tuple[Track, float, float] | None = None  # (곡, 탭한 BPM, 그때 템포)
+        self._bpm_tap: dict[str, float] = {}    # 곡 키 → 탭으로 맞춘 곡 BPM
+        # ---- DJ 테이블 (반대쪽 데크) ----
+        self.side_track: Track | None = None
+        self.side_loading = False
+        self._side_gen = 0
+        self._sync = [False, False]
+        self._cue_pt: dict[str, float] = {}     # CDJ CUE 지점 (곡 키 → 초)
+        self._promo_ticks = 0
         self._sb_tried: set[str] = set()
         self._sb_done: set[tuple[int, float]] = set()
         self.rec_file: Path | None = None
@@ -159,6 +184,8 @@ class GuildPlayer:
         self.current = None
         self.stop_recording()
         self.mixer.close_all()
+        self.side_track = None
+        self._sync = [False, False]
         if self._ticker:
             self._ticker.cancel()
         if self._dj_task:
@@ -190,6 +217,12 @@ class GuildPlayer:
             asyncio.create_task(self._on_ended(*data))
         elif event == "pending_failed":
             asyncio.create_task(self._on_pending_failed(*data))
+        elif event == "side_failed":
+            t, err = data
+            if t is not None:
+                t.stream_url = None
+            if t is not None and t is self.side_track:
+                asyncio.create_task(self.notify(f"⚠️ 데크에 올린 **{t.display}** 재생 실패: {err[:200]}"))
 
     def _on_auto_advance(self, track: Track) -> None:
         """믹서가 갭리스/크로스페이드로 다음 곡에 넘어갔을 때 대기열 정리."""
@@ -207,6 +240,9 @@ class GuildPlayer:
 
     async def _on_ended(self, track: Track | None, failed: bool, err: str) -> None:
         if track is None or track is not self.current:
+            return
+        if not failed and self.mixer.side_playing() and self.side_track is not None:
+            self._promote_side()   # 반대쪽 데크가 돌고 있으면 그 곡이 이어받음
             return
         if failed:
             track.stream_url = None
@@ -325,6 +361,7 @@ class GuildPlayer:
         self.loading = False
         self.mixer.swap(self._make_stream(track, seek), fade, align)
         self._ensure_playing()
+        asyncio.create_task(self.full_analyze(track))
         return True
 
     async def play_next(self, *, skip: bool = False, fade: float = 0.0) -> None:
@@ -494,61 +531,129 @@ class GuildPlayer:
         await self.refresh_panel(force=panel)
 
     # ------------------------------------------------------------------ DJ 도구
+    # 데크 번호(side): 0 = A(왼쪽), 1 = B(오른쪽). 대기열이 도는 쪽이 mixer.main ("ON AIR").
     def _fx_sig(self) -> tuple:
         e = self.effects
-        return (round(e.tempo(), 4), e.pitch, tuple(k for k in e.active if k in ("nightcore", "vaporwave", "daycore")))
+        rate = self.mixer.chs[self.mixer.main].pitch
+        return (round(e.tempo() * rate, 4), e.pitch, tuple(k for k in e.active if k in ("nightcore", "vaporwave", "daycore")))
 
-    def dj_bpm(self) -> tuple[float | None, str | None]:
-        """지금 들리는 BPM (속도 이펙트 반영)과 출처 (tap | auto)."""
-        cur, tempo = self.current, self.effects.tempo()
-        m = self._bpm_manual
-        if m and m[0] is cur and cur is not None:
-            return round(m[1] * tempo / m[2], 1), "tap"
+    def _side(self, side: int | None) -> int:
+        return self.mixer.main if side is None else (1 if side else 0)
+
+    def deck_track(self, side: int | None = None) -> Track | None:
+        side = self._side(side)
+        return self.current if side == self.mixer.main else self.side_track
+
+    def deck_pos(self, side: int | None = None) -> float:
+        side = self._side(side)
+        return self.position() if side == self.mixer.main else self.mixer.side_position()
+
+    def _deck_tempo(self, side: int) -> float:
+        s = self.mixer.stream_of(side)
+        return s.tempo if s is not None else self.effects.tempo()
+
+    def deck_base_bpm(self, side: int | None = None) -> tuple[float | None, str | None]:
+        """곡 자체의 BPM (속도 이펙트·피치 적용 전)."""
+        side = self._side(side)
+        t = self.deck_track(side)
+        if t is None:
+            return None, None
+        k = track_key(t)
+        if k in self._bpm_tap:
+            return self._bpm_tap[k], "tap"
+        fa = self.manager.ana_cache.get(k)
+        if fa and fa.get("bpm"):
+            return fa["bpm"], "grid"
         a = self._ana
-        if a and a[0] is cur and a[2].bpm:
-            return round(a[2].bpm * tempo / a[1][0], 1), "auto"
+        if side == self.mixer.main and a and a[0] is t and a[2].bpm:
+            return a[2].bpm / a[1][0], "auto"
         return None, None
 
-    def dj_key(self) -> tuple[str | None, str | None]:
+    def deck_bpm(self, side: int | None = None) -> tuple[float | None, str | None]:
+        """지금 들리는 BPM (속도 이펙트·피치 페이더 반영)."""
+        side = self._side(side)
+        base, src = self.deck_base_bpm(side)
+        if base is None:
+            return None, None
+        return round(base * self._deck_tempo(side) * self.mixer.chs[side].pitch, 1), src
+
+    def dj_bpm(self) -> tuple[float | None, str | None]:
+        return self.deck_bpm(None)
+
+    def deck_key(self, side: int | None = None) -> tuple[str | None, str | None]:
+        side = self._side(side)
+        t = self.deck_track(side)
+        if t is None:
+            return None, None
+        fa = self.manager.ana_cache.get(track_key(t))
+        if fa and fa.get("key"):
+            return fa["key"], fa["camelot"]
         a = self._ana
-        if a and a[0] is self.current and a[1] == self._fx_sig():
+        if side == self.mixer.main and a and a[0] is t and a[1] == self._fx_sig():
             return a[2].key, a[2].camelot
         return None, None
 
-    def set_bpm(self, bpm: float | None) -> float | None:
-        if self.current is None:
+    def dj_key(self) -> tuple[str | None, str | None]:
+        return self.deck_key(None)
+
+    def set_bpm(self, bpm: float | None, side: int | None = None) -> float | None:
+        side = self._side(side)
+        t = self.deck_track(side)
+        if t is None:
             raise ValueError("재생 중인 곡이 없어요.")
+        k = track_key(t)
         if bpm is None:
-            self._bpm_manual = None
+            self._bpm_tap.pop(k, None)
             return None
         bpm = max(40.0, min(250.0, float(bpm)))
-        self._bpm_manual = (self.current, bpm, self.effects.tempo())
+        self._bpm_tap[k] = bpm / (self._deck_tempo(side) * self.mixer.chs[side].pitch)
+        while len(self._bpm_tap) > 300:
+            self._bpm_tap.pop(next(iter(self._bpm_tap)))
         return bpm
 
-    def scale_bpm(self, factor: float) -> float | None:
-        bpm, _ = self.dj_bpm()
+    def scale_bpm(self, factor: float, side: int | None = None) -> float | None:
+        bpm, _ = self.deck_bpm(side)
         if bpm is None:
             raise ValueError("아직 BPM을 몰라요. TAP을 박자에 맞춰 눌러 주세요.")
-        return self.set_bpm(bpm * factor)
+        return self.set_bpm(bpm * factor, side)
 
-    def loop_on(self, beats: float, slip: bool = False) -> None:
+    def loop_on(self, beats: float, slip: bool = False, side: int | None = None) -> None:
+        side = self._side(side)
         if beats not in deck.LOOP_BEATS:
             raise ValueError("루프 길이가 이상해요.")
-        self.mixer.loop_on(beats, self.dj_bpm()[0], slip)
+        self.mixer.loop_on(beats, self.deck_bpm(side)[0], slip, side)
         self._ensure_playing()
 
-    def loop_off(self) -> None:
-        self.mixer.loop_off()
+    def loop_off(self, side: int | None = None) -> None:
+        self.mixer.loop_off(self._side(side))
 
-    async def beat_jump(self, beats: float) -> bool:
+    async def deck_seek(self, side: int | None, sec: float) -> None:
+        side = self._side(side)
+        if side == self.mixer.main:
+            await self.seek(sec)
+            return
+        t = self.side_track
+        if t is None:
+            raise ValueError("데크가 비어 있어요.")
+        if t.is_live:
+            raise ValueError("라이브 방송은 탐색할 수 없어요.")
+        if t.duration:
+            sec = min(sec, max(0.0, t.duration - 1))
+        await self.resolver.ensure_stream(t)
+        if self.side_track is t:
+            self.mixer.side_seek(self._make_stream(t, max(0.0, sec)))
+            self._ensure_playing()
+
+    async def beat_jump(self, beats: float, side: int | None = None) -> bool:
         """박자 단위로 앞/뒤로 건너뛰기. BPM을 모르면 120 기준 (False 반환)."""
-        if self.current is None:
+        side = self._side(side)
+        if self.deck_track(side) is None:
             raise ValueError("재생 중인 곡이 없어요.")
-        bpm = self.dj_bpm()[0]
-        # 들리는 BPM은 속도 이펙트가 반영된 값 → 곡 시간으로 되돌려 계산
-        sec_per_beat = 60.0 * self.effects.tempo() / (bpm or 120.0)
-        await self.seek(max(0.0, self.position() + beats * sec_per_beat))
-        return bpm is not None
+        base = self.deck_base_bpm(side)[0]
+        # 곡 시간 기준 한 박 = 60 / 곡 BPM
+        sec_per_beat = 60.0 / (base or 120.0 / self._deck_tempo(side))
+        await self.deck_seek(side, max(0.0, self.deck_pos(side) + beats * sec_per_beat))
+        return base is not None
 
     async def transition(self, kind: str) -> None:
         if kind not in TRANSITIONS:
@@ -557,6 +662,7 @@ class GuildPlayer:
             raise ValueError("재생 중인 곡이 없어요.")
         if self.vc and self.vc.is_paused():
             self.vc.resume()
+        self.mixer.chs[self.mixer.main].paused = False
         self.mixer.transition(kind, self.dj_bpm()[0])
         self._ensure_playing()
         await self.play_next(skip=True, fade=0.0)
@@ -565,15 +671,16 @@ class GuildPlayer:
     def _cue_store(self) -> dict:
         return self.store.setting(self.guild.id, "cues", {}) or {}
 
-    def cues(self) -> list[float | None]:
-        if self.current is None:
+    def cues(self, side: int | None = None) -> list[float | None]:
+        t = self.deck_track(side)
+        if t is None:
             return [None] * 4
-        c = self._cue_store().get(track_key(self.current))
+        c = self._cue_store().get(track_key(t))
         return list(c) + [None] * (4 - len(c)) if c else [None] * 4
 
-    def _save_cues(self, cues: list[float | None]) -> None:
+    def _save_cues(self, t: Track, cues: list[float | None]) -> None:
         all_c = dict(self._cue_store())
-        k = track_key(self.current)
+        k = track_key(t)
         all_c.pop(k, None)
         if any(x is not None for x in cues):
             all_c[k] = cues
@@ -581,27 +688,277 @@ class GuildPlayer:
             all_c.pop(next(iter(all_c)))
         self.store.set_setting(self.guild.id, "cues", all_c)
 
-    async def cue(self, i: int) -> str:
+    async def cue(self, i: int, side: int | None = None) -> str:
+        side = self._side(side)
+        t = self.deck_track(side)
         if not 0 <= i < 4:
             raise ValueError("핫큐는 1~4번이에요.")
-        if self.current is None:
+        if t is None:
             raise ValueError("재생 중인 곡이 없어요.")
-        if self.current.is_live:
+        if t.is_live:
             raise ValueError("라이브 방송엔 핫큐를 쓸 수 없어요.")
-        cues = self.cues()
+        cues = self.cues(side)
         if cues[i] is None:
-            cues[i] = round(self.position(), 2)
-            self._save_cues(cues)
+            cues[i] = round(self.deck_pos(side), 2)
+            self._save_cues(t, cues)
             return "set"
-        await self.seek(cues[i])
+        await self.deck_seek(side, cues[i])
         return "jump"
 
-    def cue_clear(self, i: int) -> None:
-        if self.current is None or not 0 <= i < 4:
+    def cue_clear(self, i: int, side: int | None = None) -> None:
+        t = self.deck_track(side)
+        if t is None or not 0 <= i < 4:
             return
-        cues = self.cues()
+        cues = self.cues(side)
         cues[i] = None
-        self._save_cues(cues)
+        self._save_cues(t, cues)
+
+    # ---- DJ 테이블: 데크 A/B ----
+    async def load_deck(self, side: int, track: Track) -> None:
+        """곡을 데크에 올림 (멈춘 상태로 대기 → PLAY). 방송 중인 데크에는 못 올림."""
+        side = self._side(side)
+        m = self.mixer
+        if side == m.main:
+            if self.current is not None:
+                raise ValueError("이 데크는 지금 방송 중(ON AIR)이에요. 반대쪽 데크에 올려 주세요.")
+            m.chs[side].paused = True
+            if not await self._start(track):
+                m.chs[side].paused = False
+                raise ValueError("곡을 불러오지 못했어요.")
+            asyncio.create_task(self.full_analyze(track))
+            return
+        self._side_gen += 1
+        gen = self._side_gen
+        self.side_track = track
+        self.side_loading = True
+        m.eject_side()
+        try:
+            await self.resolver.ensure_stream(track)
+            if self.sponsorblock:
+                try:
+                    await asyncio.wait_for(self._sb_segments(track), 2.0)
+                except asyncio.TimeoutError:
+                    pass
+        except Exception as e:
+            if gen == self._side_gen:
+                self.side_track = None
+                self.side_loading = False
+            raise ValueError(f"곡을 불러오지 못했어요: {e}")
+        if gen != self._side_gen:
+            return
+        self.side_loading = False
+        self._sync[side] = False
+        m.load_side(self._make_stream(track, self._sb_start(track)), paused=True)
+        self._cancel_idle()
+        asyncio.create_task(self.full_analyze(track))
+
+    def eject_deck(self, side: int) -> None:
+        side = self._side(side)
+        if side == self.mixer.main:
+            raise ValueError("방송 중인 데크는 꺼낼 수 없어요. 정지(⏹)를 쓰세요.")
+        self._side_gen += 1
+        self.mixer.eject_side()
+        self.side_track = None
+        self.side_loading = False
+        self._sync[side] = False
+
+    async def deck_play(self, side: int, play: bool | None = None) -> bool:
+        side = self._side(side)
+        m = self.mixer
+        ch = m.chs[side]
+        if self.deck_track(side) is None:
+            raise ValueError("데크가 비어 있어요. 곡을 먼저 올려 주세요.")
+        want = ch.paused if play is None else play
+        if want and m.stream_of(side) is None and side != m.main and not m.side_pending:
+            await self.deck_seek(side, self._cue_pt.get(track_key(self.side_track), 0.0))  # 끝난 곡 → 큐 지점부터
+        ch.paused = not want
+        if want and self._sync[side] and not m.chs[1 - side].paused and m.stream_of(1 - side) is not None:
+            self._phase_align(side)     # CDJ 비트 싱크처럼: SYNC 켠 데크를 틀면 박자 위치도 맞춰서 시작
+        if want:
+            if self.vc and self.vc.is_paused():
+                self.vc.resume()
+            self._ensure_playing()
+        return want
+
+    async def deck_cue_btn(self, side: int) -> str:
+        """CDJ의 CUE: 멈춰 있으면 지금 위치를 큐 지점으로, 재생 중이면 큐 지점으로 돌아가 멈춤."""
+        side = self._side(side)
+        t = self.deck_track(side)
+        if t is None:
+            raise ValueError("데크가 비어 있어요.")
+        ch = self.mixer.chs[side]
+        k = track_key(t)
+        if ch.paused:
+            self._cue_pt[k] = round(self.deck_pos(side), 3)
+            while len(self._cue_pt) > 200:
+                self._cue_pt.pop(next(iter(self._cue_pt)))
+            return "set"
+        ch.paused = True
+        await self.deck_seek(side, self._cue_pt.get(k, self._sb_start(t)))
+        return "back"
+
+    def set_pitch(self, side: int, pitch: float) -> None:
+        side = self._side(side)
+        self.mixer.chs[side].pitch = max(0.75, min(1.25, float(pitch)))
+        self._sync[side] = False
+
+    def set_bend(self, side: int, bend: float) -> None:
+        self.mixer.chs[self._side(side)].bend = max(-0.12, min(0.12, float(bend)))
+
+    def _sync_pitch(self, side: int) -> float | None:
+        other = 1 - side
+        target, _ = self.deck_bpm(other)
+        base, _ = self.deck_base_bpm(side)
+        if not target or not base:
+            return None
+        tempo = self._deck_tempo(side)
+        best = None
+        for f in (1.0, 2.0, 0.5):   # 반/두 배 BPM도 맞춰 봄
+            p = target * f / (base * tempo)
+            if best is None or abs(p - 1) < abs(best - 1):
+                best = p
+        return best
+
+    def sync(self, side: int, on: bool = True) -> str:
+        side = self._side(side)
+        if not on:
+            self._sync[side] = False
+            return "SYNC 끔"
+        if self.deck_track(side) is None or self.deck_track(1 - side) is None:
+            raise ValueError("두 데크에 모두 곡이 있어야 SYNC할 수 있어요.")
+        p = self._sync_pitch(side)
+        if p is None:
+            raise ValueError("BPM을 아직 몰라요. 분석이 끝나거나 TAP으로 맞춘 뒤에 눌러 주세요.")
+        if not 0.75 <= p <= 1.25:
+            raise ValueError("두 곡의 BPM 차이가 너무 커요 (±25% 넘음).")
+        self.mixer.chs[side].pitch = p
+        self._sync[side] = True
+        self._sync[1 - side] = False
+        aligned = self._phase_align(side)
+        return "🔗 SYNC: BPM" + (" + 박자 위치까지 맞췄어요" if aligned else " 맞춤 (박자 위치는 넛지로 맞춰 주세요)")
+
+    def _phase_align(self, side: int) -> bool:
+        """두 곡의 비트 그리드로 박자 위치(위상)를 맞춤 — 이 데크를 조금 앞으로 건너뛰어서."""
+        other = 1 - side
+        ts, to = self.deck_track(side), self.deck_track(other)
+        fs = self.manager.ana_cache.get(track_key(ts)) if ts else None
+        fo = self.manager.ana_cache.get(track_key(to)) if to else None
+        bs, bo = self.deck_base_bpm(side)[0], self.deck_base_bpm(other)[0]
+        if not (fs and fo and bs and bo) or fs.get("offset") is None or fo.get("offset") is None:
+            return False
+        m = self.mixer
+        with m.lock:
+            ps, po = self.deck_pos(side), self.deck_pos(other)
+            ph_s = ((ps - fs["offset"]) * bs / 60.0) % 1.0
+            ph_o = ((po - fo["offset"]) * bo / 60.0) % 1.0
+            delta = (ph_o - ph_s) % 1.0       # 이 데크가 앞으로 가야 할 박자 (0~1)
+            sec = delta * 60.0 / bs           # 곡 시간
+            m.phase_skip(side, int(sec / self._deck_tempo(side) * deck.SR))
+        return True
+
+    def deck_hp(self, side: int, on: bool) -> None:
+        self.mixer.chs[self._side(side)].cue = bool(on)
+
+    def _promote_side(self) -> None:
+        """반대쪽 데크가 방송을 이어받음: 크로스페이더를 넘겼거나, 방송 중이던 곡이 끝났을 때."""
+        m = self.mixer
+        old, new = self.current, self.side_track
+        if new is None:
+            return
+        self._start_gen += 1
+        m.swap_roles()
+        self.loading = False
+        self.current = new
+        self.side_track = old if m.side is not None else None
+        self.side_loading = False
+        self._sync[m.main] = False          # 방송을 이어받은 곡이 새로 올린 곡을 따라가지 않게
+        if old is not None:
+            self.history.append(old)
+            if self.repeat == "queue":
+                self.queue.append(old)
+        self._next_gen += 1
+        self._cancel_idle()
+        log.info("🎚️ 데크 %s 가 방송을 이어받음: %s", "AB"[m.main], new.title[:40])
+        asyncio.create_task(self.refresh_panel(force=True, announce=True))
+
+    def _dj_table_tick(self) -> None:
+        m = self.mixer
+        for side in (0, 1):
+            if self._sync[side]:
+                if self.deck_track(side) is None or self.deck_track(1 - side) is None:
+                    self._sync[side] = False
+                    continue
+                p = self._sync_pitch(side)
+                if p is not None and 0.75 <= p <= 1.25 and abs(p - m.chs[side].pitch) > 1e-4:
+                    m.chs[side].pitch = p
+        main_ch = m.chs[m.main]
+        handover = (m.side_playing() and self.side_track is not None and not self.side_loading
+                    and (self.current is None or main_ch.paused or m.xf_gain(m.main) * main_ch.fader < 0.03))
+        self._promo_ticks = self._promo_ticks + 1 if handover else 0
+        if self._promo_ticks >= 6:   # 1.5초 동안 반대쪽만 들리면
+            self._promo_ticks = 0
+            self._promote_side()
+
+    async def full_analyze(self, t: Track) -> dict | None:
+        """곡 전체를 한 번 받아서 파형·BPM·비트 그리드·키를 계산 (곡마다 한 번, 캐시)."""
+        k = track_key(t)
+        mgr = self.manager
+        if k in mgr.ana_cache:
+            return mgr.ana_cache[k]
+        if t.is_live or (t.duration and t.duration > 20 * 60) or k in mgr.ana_busy:
+            return None
+        mgr.ana_busy.add(k)
+        try:
+            await self.resolver.ensure_stream(t)
+            async with mgr.ana_sem:
+                res = await self.loop.run_in_executor(None, _decode_analyze, self.cfg.ffmpeg, t.stream_url, t.headers)
+        except Exception as e:
+            log.info("곡 분석 실패 (%s): %s", t.title[:40], e)
+            res = None
+        finally:
+            mgr.ana_busy.discard(k)
+        if res:
+            mgr.ana_cache[k] = res
+            while len(mgr.ana_cache) > 40:
+                mgr.ana_cache.pop(next(iter(mgr.ana_cache)))
+            log.info("🎼 분석 완료: %s · BPM %s · 키 %s", t.title[:40], res.get("bpm"), res.get("key"))
+        return res
+
+    def deck_state(self, side: int) -> dict:
+        m = self.mixer
+        ch = m.chs[side]
+        main = side == m.main
+        t = self.deck_track(side)
+        s = m.stream_of(side)
+        k = track_key(t) if t else None
+        fa = self.manager.ana_cache.get(k) if k else None
+        bpm, src = self.deck_bpm(side)
+        base, _ = self.deck_base_bpm(side)
+        key, cam = self.deck_key(side)
+        playing = bool(t and s is not None and not ch.paused and not (main and self.is_paused))
+        lp = ch.looper
+        pos = self.deck_pos(side) if t else 0.0
+        speed = self._deck_tempo(side) * ch.rate if playing else 0.0
+        buf = lp.buf
+        if lp.active and not lp.slip and buf is not None and t:
+            # 루프 중엔 스트림이 멈춰 있으니, 화면 재생 위치는 루프 안에서 도는 위치로
+            pos -= (len(buf) - lp.idx) / 2 / deck.SR * self._deck_tempo(side) * ch.rate
+        return {
+            "track": {"title": t.title, "author": t.author, "duration": t.duration, "thumb": t.thumbnail,
+                      "live": t.is_live} if t else None,
+            "main": main, "loading": (self.loading if main else self.side_loading) and t is not None,
+            "playing": playing, "pos": round(max(0.0, pos), 3),
+            "speed": round(speed, 5),
+            "pitch": round(ch.pitch, 5), "bend": ch.bend, "sync": self._sync[side],
+            "bpm": bpm, "bpm_src": src, "base_bpm": base, "offset": fa.get("offset") if fa else None,
+            "tempo": self._deck_tempo(side), "key": key, "camelot": cam,
+            "wave": k if fa else None, "analyzing": bool(k and k in self.manager.ana_busy),
+            "cues": self.cues(side), "cue_pt": self._cue_pt.get(k) if k else None,
+            "loop": {"on": lp.active, "beats": lp.beats if lp.active else None, "slip": lp.slip,
+                     "end": round(self.deck_pos(side), 3) if lp.active and not lp.slip and t else None},
+            "filter": ch.bus.filter, "iso": ch.bus.iso, "kill": ch.bus.kill,
+            "fader": ch.fader, "hp": ch.cue, "gain": round(ch.gain, 3),
+        }
 
     # ---- 녹음 ----
     @property
@@ -743,6 +1100,7 @@ class GuildPlayer:
                 n += 1
                 try:
                     await self._sb_check()
+                    self._dj_table_tick()
                     if n % 16 == 0 and not self._ana_busy:
                         await self._analyze()
                     r = self.mixer.recorder
@@ -772,6 +1130,8 @@ class GuildPlayer:
             "rec": {"on": r is not None, "sec": round(r.seconds, 1) if r else 0,
                     "file": self.rec_file.name if r and self.rec_file else None},
             "sponsorblock": self.sponsorblock,
+            "main": m.main, "decks": [self.deck_state(0), self.deck_state(1)],
+            "xf": m.xf, "xf_curve": m.xf_curve, "hp_mix": m.hp_mix, "level": round(m.level, 3),
             "playlists": [{"name": k, "count": len(v)} for k, v in sorted(self.store.playlists(self.guild.id).items())],
         }
 
@@ -901,6 +1261,9 @@ class PlayerManager:
         self.pads = pads or PadBank(cfg.ffmpeg, Path(cfg.sfx_dir) / "launchpad")
         self.players: dict[int, GuildPlayer] = {}
         self.sb_cache: dict[str, list[tuple[float, float]]] = {}
+        self.ana_cache: dict[str, dict] = {}       # 곡 키 → 전체 분석 (파형·BPM·비트 그리드·키)
+        self.ana_busy: set[str] = set()
+        self.ana_sem = asyncio.Semaphore(1)        # 분석은 한 번에 하나 (라즈베리파이 배려)
 
     def get(self, guild: discord.Guild) -> GuildPlayer:
         p = self.players.get(guild.id)

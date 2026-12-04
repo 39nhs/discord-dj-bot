@@ -45,7 +45,8 @@
       else if (m.t === "kits") { catalog.kits = m.kits; $("#kitBar").dataset.sig = ""; renderPads(); }
       else if (m.t === "state") onState(m);
       else if (m.t === "toast") toast(m.msg, m.level);
-      else if (m.t === "search") showResults(m.results);
+      else if (m.t === "search") { if (!onSearch(m)) showResults(m.results); }
+      else if (m.t === "wave") onWave(m);
       else if (m.t === "logs") addLogs(m.lines);
     };
     ws.onclose = (ev) => {
@@ -185,6 +186,7 @@
   function paintRange(el) {
     const min = +el.min, max = +el.max;
     el.style.setProperty("--fill", ((+el.value - min) / (max - min)) * 100 + "%");
+    if (el.parentElement?.classList.contains("knob")) drawKnob(el);
   }
 
   function renderControls(p) {
@@ -334,7 +336,7 @@
     $$("#sizeSeg button").forEach((t) => t.classList.toggle("on", t.dataset.size === size));
     $("#modeSeg").style.visibility = tab === "fx" ? "visible" : "hidden";
     $("#padHint").innerHTML = isDJ
-      ? `키보드 <kbd>1</kbd>~<kbd>8</kbd> 루프 · <kbd>[</kbd><kbd>]</kbd> 루프 길이 · <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> 핫큐 · <kbd>←</kbd><kbd>→</kbd> 비트 점프 · <kbd>T</kbd> 탭 템포 · <kbd>Space</kbd> 재생/정지 · 🎹 MIDI 매핑으로 컨트롤러 노브·버튼도 연결돼요`
+      ? `데크 A: <kbd>Z</kbd> CUE · <kbd>X</kbd> 재생 · <kbd>C</kbd> SYNC · <kbd>1</kbd>~<kbd>4</kbd> 핫큐 &nbsp;|&nbsp; 데크 B: <kbd>M</kbd> CUE · <kbd>,</kbd> 재생 · <kbd>.</kbd> SYNC · <kbd>7</kbd>~<kbd>0</kbd> 핫큐 &nbsp;|&nbsp; <kbd>←</kbd><kbd>→</kbd> 크로스페이더 · <kbd>T</kbd> 탭 · <kbd>Shift</kbd>+핫큐 = 지우기 · 노브는 끌기/휠, 더블클릭 = 처음 값 · 🎹 MIDI 매핑으로 컨트롤러도 연결돼요`
       : tab === "lp"
       ? `키보드 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> / <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> / <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / <kbd>Z</kbd><kbd>X</kbd><kbd>C</kbd><kbd>V</kbd> 로 4×4 패드를 쳐요 · 노래 위에 바로 겹쳐 나와요`
       : `키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지`;
@@ -624,54 +626,203 @@
   });
   $("#restartBot").addEventListener("click", () => { send("restart_bot"); $("#settings").close(); });
 
-  // ------------------------------------------------------------------ DJ 데크
-  let loopMode = store.get("loopMode", "loop");
+  // ------------------------------------------------------------------ DJ 테이블 (데크 A / B + 믹서)
+  const AB = "AB";
   const BEAT_LABEL = { 0.125: "1/8", 0.25: "1/4", 0.5: "1/2", 1: "1", 2: "2", 4: "4", 8: "8", 16: "16" };
   const CUE_HUES = [0, 120, 210, 45];
+  let DJ = null, djAt = 0;                       // 마지막 DJ 상태와 받은 시각 (위치 보간용)
+  const waves = new Map(), waveReq = new Set();  // 곡 키 → 파형
+  let waveZoom = Math.min(24, Math.max(3, +store.get("waveZoom", "8")));   // 스크롤 파형에 보이는 초
+  const pRange = [0, 1].map((i) => (store.get("pRange" + i, "8") === "16" ? 16 : 8));
+  const lmode = [0, 1].map((i) => store.get("lmode" + i, "loop"));
+  const rollHeld = [null, null];
+  const dkEl = (i) => $("#dk" + i);
+  const stripEl = (i) => $(`#djMixer .strip[data-deck="${i}"]`);
+
+  // ---- 노브 (숨은 range input을 감싸서 MIDI·슬라이더 코드와 그대로 호환)
+  function knobHTML(attr, label, min, max, step, val) {
+    return `<div class="knob" title="위아래로 끌기 · 휠 · 더블클릭 = 처음 값"><input type="range" ${attr} min="${min}" max="${max}" step="${step}" value="${val}" data-def="${val}" tabindex="-1" aria-label="${label}">` +
+      `<svg viewBox="0 0 44 44" aria-hidden="true"><circle class="kn-bg" cx="22" cy="22" r="17"/><path class="kn-arc"/><line class="kn-ptr" x1="22" y1="22" x2="22" y2="9"/></svg><small>${label}</small></div>`;
+  }
+  function arcPath(r, a0, a1) {
+    if (a1 - a0 < 0.5) return "";
+    const p = (a) => [22 + r * Math.sin(a * Math.PI / 180), 22 - r * Math.cos(a * Math.PI / 180)];
+    const [x0, y0] = p(a0), [x1, y1] = p(a1);
+    return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  }
+  function drawKnob(inp) {
+    const k = inp.closest(".knob"); if (!k) return;
+    const min = +inp.min, max = +inp.max, v = +inp.value, d = +inp.dataset.def;
+    const ang = (x) => -135 + ((x - min) / (max - min)) * 270;
+    const a0 = ang(d), a1 = ang(v);
+    k.querySelector(".kn-ptr").setAttribute("transform", `rotate(${a1.toFixed(1)} 22 22)`);
+    k.querySelector(".kn-arc").setAttribute("d", arcPath(17, Math.min(a0, a1), Math.max(a0, a1)));
+    k.classList.toggle("moved", Math.abs(v - d) > 1e-6);
+  }
+  function wireKnob(k) {
+    const inp = $("input", k);
+    let y0 = null, v0 = 0;
+    const set = (v) => { inp.value = v; inp.dispatchEvent(new Event("input")); };
+    k.addEventListener("pointerdown", (ev) => { ev.preventDefault(); try { k.setPointerCapture(ev.pointerId); } catch {} y0 = ev.clientY; v0 = +inp.value; dragging.add(inp); });
+    k.addEventListener("pointermove", (ev) => { if (y0 === null) return; set(v0 + ((y0 - ev.clientY) / 160) * (+inp.max - +inp.min) * (ev.shiftKey ? 0.25 : 1)); });
+    const end = () => { if (y0 === null) return; y0 = null; inp.dispatchEvent(new Event("change")); };
+    k.addEventListener("pointerup", end); k.addEventListener("pointercancel", end);
+    k.addEventListener("dblclick", () => { set(+inp.dataset.def); inp.dispatchEvent(new Event("change")); });
+    k.addEventListener("wheel", (ev) => {
+      ev.preventDefault(); dragging.add(inp);
+      set(+inp.value - Math.sign(ev.deltaY) * (+inp.max - +inp.min) / 40);
+      clearTimeout(k._wt); k._wt = setTimeout(() => inp.dispatchEvent(new Event("change")), 220);
+    }, { passive: false });
+    inp.addEventListener("input", () => drawKnob(inp));
+    drawKnob(inp);
+  }
+  function vfaderDbl(el) { el.addEventListener("dblclick", () => { el.value = el.dataset.def; el.dispatchEvent(new Event("input")); el.dispatchEvent(new Event("change")); }); }
+
+  function deckHTML(i) {
+    const hc = [0, 1, 2, 3].map((j) => `<button type="button" class="btn hc" data-hc="${j}" style="--h:${CUE_HUES[j]}">${j + 1}</button>`).join("");
+    const lb = (catalog.loop_beats || []).map((b) => `<button type="button" class="btn" data-lb="${b}">${BEAT_LABEL[b] || b}</button>`).join("");
+    const jp = [-16, -4, -1, 1, 4, 16].map((n) => `<button type="button" class="btn" data-jump="${n}" title="${Math.abs(n)}박 ${n < 0 ? "뒤로" : "앞으로"}">${n < 0 ? "◀" + -n : n + "▶"}</button>`).join("");
+    return `<section class="dk empty" id="dk${i}" data-deck="${i}">
+      <header class="dk-head"><span class="dk-id">${AB[i]}</span>
+        <div class="dk-title"><b data-t="title">비어 있음</b><small data-t="author">아래 목록에서 ${AB[i]} 버튼으로 곡을 올리세요</small></div>
+        <span class="onair" title="지금 디스코드로 나가는 메인 데크 (대기열이 이어지는 쪽)">ON AIR</span>
+        <button type="button" class="mini" data-f="eject" title="데크 비우기">⏏</button></header>
+      <div class="dk-read">
+        <div class="rd"><small>BPM</small><b data-t="bpm">--</b><span data-t="bpmsrc"></span></div>
+        <div class="rd"><small>KEY</small><b data-t="key">--</b><span data-t="cam"></span></div>
+        <div class="rd"><small>TIME</small><b data-t="time">-:--</b><span data-t="remain"></span></div>
+      </div>
+      <canvas class="ov" data-c="ov" title="누르면 그 위치로"></canvas>
+      <div class="dk-body">
+        <div class="dk-ctl">
+          <div class="dk-transport">
+            <button type="button" class="btn cuebtn" data-f="cuebtn" title="멈춰 있으면 지금 위치를 CUE로 · 재생 중이면 CUE로 돌아가 멈춤">CUE</button>
+            <button type="button" class="btn playbtn" data-f="play" title="재생 / 멈춤">▶</button>
+            <button type="button" class="btn syncbtn" data-f="sync" title="반대쪽 데크에 BPM·박자 맞추기">SYNC</button>
+          </div>
+          <div class="dk-row"><button type="button" class="btn small" data-f="tap" title="박자에 맞춰 4번 이상">TAP</button><button type="button" class="btn small" data-f="half" title="BPM 반으로">÷2</button><button type="button" class="btn small" data-f="double" title="BPM 두 배로">×2</button><button type="button" class="btn small ghost" data-f="bpmauto" title="분석 값으로 되돌리기">자동</button></div>
+          <div class="dk-lbl">핫큐 <small>빈 칸 = 저장 · 우클릭 = 지우기</small></div>
+          <div class="hcs">${hc}</div>
+          <div class="dk-lbl">루프 <span class="seg mini-seg"><button type="button" data-lm="loop">루프</button><button type="button" data-lm="roll" title="누르는 동안만 반복, 떼면 원래 흐름으로">롤</button></span>
+            <span class="lsz"><button type="button" class="btn small" data-f="lhalf" title="루프 반으로">½</button><button type="button" class="btn small" data-f="ldouble" title="루프 두 배로">×2</button><button type="button" class="btn small ghost" data-f="loff">끄기</button></span></div>
+          <div class="lbs">${lb}</div>
+          <div class="jps">${jp}</div>
+        </div>
+        <div class="dk-pitch">
+          <span class="pv" data-t="pitchv">0.0%</span>
+          <input type="range" class="vfader" data-k="pitch" min="-8" max="8" step="0.02" value="0" data-def="0" aria-label="피치 ${AB[i]}" title="피치(속도) · 더블클릭 = 0">
+          <button type="button" class="mini prange" data-f="prange" title="피치 범위 바꾸기">±8%</button>
+          <div class="nudge"><button type="button" class="btn small" data-nudge="-1" title="누르는 동안 살짝 느리게">◀</button><button type="button" class="btn small" data-nudge="1" title="누르는 동안 살짝 빠르게">▶</button></div>
+        </div>
+      </div>
+    </section>`;
+  }
+  function mixerHTML() {
+    const strip = (i) => `<div class="strip" data-deck="${i}"><span class="strip-id">${AB[i]}</span>
+      ${["HIGH", "MID", "LOW"].map((n, j) => { const band = 2 - j; return `<div class="eqrow">${knobHTML(`data-k="iso${band}"`, n, 0, 1.5, 0.01, 1)}<button type="button" class="kill" data-kill="${band}" title="${n} 완전히 빼기 (KILL)">K</button></div>`; }).join("")}
+      ${knobHTML('data-k="filter"', "FILTER", -1, 1, 0.01, 0)}
+      <button type="button" class="btn hpbtn" data-f="hp" title="헤드폰으로 미리 듣기 (CUE)">🎧</button>
+      <input type="range" class="vfader ch" data-k="fader" min="0" max="1" step="0.01" value="1" data-def="1" aria-label="채널 페이더 ${AB[i]}">
+    </div>`;
+    return `<section class="mx" id="djMixer">
+      <div class="mx-strips">${strip(0)}<div class="mx-mid"><div class="vu" id="djVu"><i></i></div><small>MASTER</small></div>${strip(1)}</div>
+      <div class="xf"><b>A</b><input type="range" id="djXf" min="-1" max="1" step="0.01" value="0" data-def="0" aria-label="크로스페이더" title="크로스페이더 · 더블클릭 = 가운데 · 키보드 ← →"><b>B</b></div>
+      <div class="seg xf-curve" id="djXfCurve"><button type="button" data-curve="smooth" class="on" title="가운데에서 둘 다 크게 · 부드럽게 넘어감">부드럽게</button><button type="button" data-curve="sharp" title="끝에서만 확 바뀜 (스크래치용)">날카롭게</button></div>
+      <div class="hp-box">
+        <button type="button" class="btn" id="hpBtn" title="🎧 켠 데크 소리를 이 브라우저(헤드폰)로 들어요 · 디스코드엔 안 나가요">🎧 헤드폰<br>켜기</button>
+        <div class="hp-knobs">${knobHTML('id="djHpMix"', "CUE↔MST", 0, 1, 0.01, 0)}${knobHTML('id="djHpVol"', "헤드폰 볼륨", 0, 1.5, 0.01, 1)}</div>
+        <select id="hpOut" hidden title="헤드폰 출력 장치"></select>
+      </div>
+    </section>`;
+  }
+
   function buildDJ() {
-    $("#loopBtns").innerHTML = (catalog.loop_beats || []).map((b, i) =>
-      `<button type="button" class="btn" data-beats="${b}" title="${BEAT_LABEL[b] || b}박 (${i + 1})">${BEAT_LABEL[b] || b}</button>`).join("");
+    $("#djTable").innerHTML = deckHTML(0) + mixerHTML() + deckHTML(1);
     $("#djTrans").innerHTML = (catalog.transitions || []).map((t) =>
       `<button type="button" class="btn" data-trans="${esc(t.key)}">${esc(t.label)}</button>`).join("");
-    $("#djCues").innerHTML = [0, 1, 2, 3].map((i) =>
-      `<button type="button" class="btn" data-cue="${i}" style="--h:${CUE_HUES[i]}">${"QWER"[i]} · 핫큐 ${i + 1}<small>비어 있음</small></button>`).join("");
-    const iso = $("#djIso");
-    iso.innerHTML = ["LOW", "MID", "HIGH"].map((n, i) => `<div class="iso-row"><b>${n}</b>
-      <input type="range" min="0" max="1.5" step="0.01" value="1" data-iso="${i}" aria-label="${n}">
-      <output data-isov="${i}">100%</output><button type="button" class="btn kill" data-kill="${i}">KILL</button></div>`).join("");
-    $$("[data-iso]", iso).forEach((el) => {
-      bindSlider(el, (v) => send("dj_iso", { band: +el.dataset.iso, v }), 40);
-      el.addEventListener("input", () => { $(`[data-isov="${el.dataset.iso}"]`).textContent = Math.round(el.value * 100) + "%"; });
-      el.addEventListener("dblclick", () => { el.value = 1; paintRange(el); el.dispatchEvent(new Event("input")); el.dispatchEvent(new Event("change")); });
-      paintRange(el);
+    $$("#djTable .knob").forEach(wireKnob);
+    $$("#djTable .vfader, #djXf").forEach(vfaderDbl);
+    [0, 1].forEach((i) => {
+      const st = stripEl(i), dk = dkEl(i);
+      $$("[data-k^=iso]", st).forEach((el) => bindSlider(el, (v) => send("dj_iso", { deck: i, band: +el.dataset.k.slice(3), v }), 40));
+      bindSlider($('[data-k="filter"]', st), (v) => send("dj_filter", { deck: i, v: Math.abs(v) < 0.03 ? 0 : v }), 40);
+      bindSlider($('[data-k="fader"]', st), (v) => send("dj_fader", { deck: i, v }), 40);
+      const pf = $('[data-k="pitch"]', dk);
+      pf.min = -pRange[i]; pf.max = pRange[i];
+      $('[data-f="prange"]', dk).textContent = `±${pRange[i]}%`;
+      bindSlider(pf, (v) => send("dj_pitch", { deck: i, v: 1 + v / 100 }), 60);
+      pf.addEventListener("input", () => { $('[data-t="pitchv"]', dk).textContent = fmtPitch(+pf.value); });
+      $$("[data-lm]", dk).forEach((b) => b.classList.toggle("on", b.dataset.lm === lmode[i]));
+      const ov = $('[data-c="ov"]', dk);
+      ov.addEventListener("pointerdown", (ev) => {
+        const d = DJ?.decks?.[i]; const w = d?.wave && waves.get(d.wave);
+        const dur = d?.track?.duration || w?.dur; if (!dur) return;
+        const r = ov.getBoundingClientRect();
+        send("dj_seek", { deck: i, sec: Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * dur });
+      });
     });
-    $$("#loopMode button").forEach((b) => b.classList.toggle("on", b.dataset.lmode === loopMode));
+    $$("#djTable input[type=range]").forEach(paintRange);
+    bindSlider($("#djXf"), (v) => send("dj_xf", { v: Math.abs(v) < 0.03 ? 0 : v }), 30);
+    bindSlider($("#djHpMix"), (v) => send("dj_hp_mix", { v }), 60);
+    const hv = $("#djHpVol");
+    hv.value = store.get("hpVol", "1"); drawKnob(hv);
+    hv.addEventListener("input", () => { if (HP.gain) HP.gain.gain.value = +hv.value; });
+    hv.addEventListener("change", () => { store.set("hpVol", hv.value); setTimeout(() => dragging.delete(hv), 400); });
+    $$("#djXfCurve button").forEach((b) => b.addEventListener("click", () => send("dj_xf_curve", { curve: b.dataset.curve })));
+    $("#hpBtn").addEventListener("click", () => (HP.on ? hpStop() : hpStart()));
+    $("#hpOut").addEventListener("change", (ev) => { if (HP.ctx?.setSinkId) HP.ctx.setSinkId(ev.target.value).catch(() => toast("그 출력 장치를 쓸 수 없어요.", "error")); });
+    if (DJ) renderDJ(DJ, S?.recordings || []);
     buildMidiActs(); renderMidiList();
+  }
+  const fmtPitch = (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(1) + "%";
+
+  // ---- 상태 반영
+  function T(root, k, v) { const e = $(`[data-t="${k}"]`, root); if (e && e.textContent !== v) e.textContent = v; }
+  function renderDeck(i, d) {
+    const el = dkEl(i); if (!el) return;
+    const t = d?.track;
+    el.classList.toggle("main", !!d?.main);
+    el.classList.toggle("empty", !t);
+    el.classList.toggle("playing", !!d?.playing);
+    el.classList.toggle("loading", !!d?.loading);
+    T(el, "title", t ? t.title : "비어 있음");
+    T(el, "author", t ? (d.loading ? "불러오는 중…" : t.author || "") : `아래 목록에서 ${AB[i]} 버튼으로 곡을 올리세요`);
+    $('[data-t="title"]', el).title = t ? t.title : "";
+    T(el, "bpm", d?.bpm ? d.bpm.toFixed(1) : "--");
+    if (!taps[i].length || performance.now() - taps[i][taps[i].length - 1] > 2000)
+      T(el, "bpmsrc", d ? ({ tap: "탭", grid: "비트 그리드", auto: "자동 분석" }[d.bpm_src] || (d.analyzing ? "분석 중…" : "")) : "");
+    T(el, "key", d?.key || "--");
+    T(el, "cam", d?.camelot ? "Camelot " + d.camelot : d?.analyzing ? "분석 중…" : "");
+    const pb = $('[data-f="play"]', el);
+    pb.textContent = d?.playing ? "⏸" : "▶"; pb.classList.toggle("on", !!d?.playing);
+    $('[data-f="cuebtn"]', el).classList.toggle("on", !!t && !d.playing && d.cue_pt != null);
+    $('[data-f="sync"]', el).classList.toggle("on", !!d?.sync);
+    $$("[data-hc]", el).forEach((b, j) => { const v = d?.cues?.[j]; b.classList.toggle("set", v != null); b.title = v != null ? `핫큐 ${j + 1}: ${fmt(v)} (우클릭 = 지우기)` : `핫큐 ${j + 1} (비어 있음 · 누르면 지금 위치 저장)`; });
+    $$("[data-lb]", el).forEach((b) => b.classList.toggle("on", !!(d?.loop?.on && d.loop.beats === +b.dataset.lb)));
+    const pf = $('[data-k="pitch"]', el);
+    if (d) { setRange(pf, (d.pitch - 1) * 100); if (!dragging.has(pf)) T(el, "pitchv", fmtPitch((d.pitch - 1) * 100)); }
+    const st = stripEl(i);
+    if (st && d) {
+      [0, 1, 2].forEach((b) => { setRange($(`[data-k="iso${b}"]`, st), d.iso[b]); $(`[data-kill="${b}"]`, st).classList.toggle("on", !!d.kill[b]); });
+      setRange($('[data-k="filter"]', st), d.filter);
+      setRange($('[data-k="fader"]', st), d.fader);
+      $('[data-f="hp"]', st).classList.toggle("on", !!d.hp);
+      st.classList.toggle("main", !!d.main);
+    }
+    if (d?.wave && !waves.has(d.wave) && !waveReq.has(d.wave)) { waveReq.add(d.wave); send("dj_wave", { key: d.wave }); }
   }
   function renderDJ(dj, recs) {
     if (!dj) return;
-    const bpmBox = $("#djBpm").parentElement;
-    $("#djBpm").textContent = dj.bpm ? (Math.round(dj.bpm * 10) / 10).toFixed(dj.bpm % 1 ? 1 : 0) : "--";
-    $("#djBpmSrc").textContent = dj.bpm_src === "tap" ? "탭으로 맞춤" : dj.bpm_src === "auto" ? "자동 분석" : dj.analyzing ? "분석 중…" : "";
-    bpmBox.classList.toggle("wait", !dj.bpm && !!dj.analyzing);
-    $("#djKey").textContent = dj.key || "--";
-    $("#djCamelot").textContent = dj.camelot ? `Camelot ${dj.camelot}` : dj.analyzing ? "분석 중…" : "";
-    $("#djKey").parentElement.classList.toggle("wait", !dj.key && !!dj.analyzing);
-    setRange($("#djFilter"), dj.filter);
-    $$("[data-iso]").forEach((el, i) => { setRange(el, dj.iso[i]); if (!dragging.has(el)) $(`[data-isov="${i}"]`).textContent = Math.round(dj.iso[i] * 100) + "%"; });
-    $$("[data-kill]").forEach((b, i) => b.classList.toggle("on", !!dj.kill[i]));
-    $$("#loopBtns [data-beats]").forEach((b) => b.classList.toggle("on", dj.loop.on && +b.dataset.beats === dj.loop.beats));
-    $("#loopHint").innerHTML = dj.loop.on ? `<span class="loop-on-badge">● ${dj.loop.slip ? "롤" : "루프"} ${BEAT_LABEL[dj.loop.beats] || dj.loop.beats}박</span>${dj.bpm ? "" : " · BPM을 몰라서 120 기준"}`
-      : "박자 단위로 반복 · 다시 누르면 해제";
-    $$("#djCues [data-cue]").forEach((b, i) => {
-      const v = dj.cues[i];
-      b.classList.toggle("set", v != null);
-      b.querySelector("small").textContent = v != null ? fmt(v) : "비어 있음";
-    });
+    DJ = dj; djAt = performance.now();
+    if (!$("#dk0")) return;
+    [0, 1].forEach((i) => renderDeck(i, dj.decks?.[i]));
+    if (dj.xf != null) setRange($("#djXf"), dj.xf);
+    $$("#djXfCurve button").forEach((b) => b.classList.toggle("on", b.dataset.curve === (dj.xf_curve || "smooth")));
+    if (dj.hp_mix != null) setRange($("#djHpMix"), dj.hp_mix);
     const rb = $("#recBtn");
-    rb.classList.toggle("on", dj.rec.on);
-    rb.textContent = dj.rec.on ? "⏹ 녹음 멈추기" : "⏺ 녹음";
-    $("#recTime").textContent = dj.rec.on ? `REC ${fmt(dj.rec.sec)}` : "";
+    rb.classList.toggle("on", !!dj.rec?.on);
+    rb.textContent = dj.rec?.on ? "⏹ 녹음 멈추기" : "⏺ 녹음";
+    $("#recTime").textContent = dj.rec?.on ? `REC ${fmt(dj.rec.sec)}` : "";
     const sig = recs.map((r) => r.name + r.mb).join("|");
     const ul = $("#recList");
     if (ul.dataset.sig !== sig) {
@@ -682,119 +833,344 @@
     }
     $("#sbToggle").checked = !!dj.sponsorblock;
     renderPlaylists(dj.playlists || []);
+    renderBrowser();
     midiLeds();
   }
-  $("#djFilter").addEventListener("dblclick", () => { const el = $("#djFilter"); el.value = 0; paintRange(el); send("dj_filter", { v: 0 }); });
-  bindSlider($("#djFilter"), (v) => send("dj_filter", { v: Math.abs(v) < 0.03 ? 0 : v }), 40);
-  $("#djIso").addEventListener("click", (ev) => {
-    const b = ev.target.closest("[data-kill]"); if (!b) return;
-    const on = !b.classList.contains("on"); b.classList.toggle("on", on);
-    send("dj_kill", { band: +b.dataset.kill, on });
-  });
-  function setLoopMode(m) {
-    loopMode = m; store.set("loopMode", loopMode);
-    $$("#loopMode button").forEach((x) => x.classList.toggle("on", x.dataset.lmode === m));
-    toast(loopMode === "roll" ? "롤: 누르고 있는 동안만 반복, 떼면 곡이 흘러간 자리로 돌아와요" : "루프: 누르면 반복, 다시 누르면 해제");
-    midiLeds();
+  function onWave(m) {
+    waveReq.delete(m.key);
+    if (!m.data) return;
+    const bin = atob(m.data), data = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) data[k] = bin.charCodeAt(k);
+    waves.set(m.key, { fps: m.fps, dur: m.dur, data });
+    while (waves.size > 12) waves.delete(waves.keys().next().value);
   }
-  $$("#loopMode button").forEach((b) => b.addEventListener("click", () => setLoopMode(b.dataset.lmode)));
-  function loopDown(b, roll = loopMode === "roll") {
-    const beats = +b.dataset.beats;
-    b._roll = roll;
-    if (roll) { b.classList.add("on"); send("dj_loop", { beats, slip: true }); return; }
-    const lp = S?.player?.dj?.loop;
-    if (lp?.on && lp.beats === beats) { b.classList.remove("on"); send("dj_loop_off"); }
-    else { $$("#loopBtns button").forEach((x) => x.classList.toggle("on", x === b)); send("dj_loop", { beats, slip: false }); }
+
+  // ---- 조작 (마우스 · 키보드 · MIDI 공통)
+  const taps = [[], []];
+  function tapDeck(i) {
+    const now = performance.now(), tp = taps[i];
+    const b = $('[data-f="tap"]', dkEl(i)); b?.classList.add("hit"); setTimeout(() => b?.classList.remove("hit"), 80);
+    if (tp.length && now - tp[tp.length - 1] > 2000) tp.length = 0;
+    tp.push(now); if (tp.length > 12) tp.shift();
+    if (tp.length >= 4) send("dj_bpm", { deck: i, bpm: Math.round((60000 / ((tp[tp.length - 1] - tp[0]) / (tp.length - 1))) * 10) / 10 });
+    else T(dkEl(i), "bpmsrc", `${4 - tp.length}번 더…`);
   }
-  function loopUp(b) { if (b._roll && b._down) { b.classList.remove("on"); send("dj_loop_off"); } b._down = false; b._roll = false; }
-  function loopResize(f) {
-    const lp = S?.player?.dj?.loop, sizes = catalog.loop_beats || [];
+  function loopPress(i, beats, down, invert = false) {
+    if (!down) { if (rollHeld[i] === beats) { rollHeld[i] = null; send("dj_loop_off", { deck: i }); } return; }
+    const roll = (lmode[i] === "roll") !== invert;
+    if (roll) { rollHeld[i] = beats; send("dj_loop", { deck: i, beats, slip: true }); return; }
+    const lp = DJ?.decks?.[i]?.loop;
+    if (lp?.on && lp.beats === beats) send("dj_loop_off", { deck: i });
+    else send("dj_loop", { deck: i, beats, slip: false });
+  }
+  function loopResize(i, f) {
+    const lp = DJ?.decks?.[i]?.loop, sizes = catalog.loop_beats || [];
     if (!lp?.on) { toast("루프가 켜져 있을 때 길이를 바꿀 수 있어요."); return; }
-    const i = sizes.indexOf(lp.beats) + (f > 1 ? 1 : -1);
-    if (i < 0 || i >= sizes.length) return;
-    send("dj_loop", { beats: sizes[i], slip: lp.slip });
+    const j = sizes.indexOf(lp.beats) + (f > 1 ? 1 : -1);
+    if (j >= 0 && j < sizes.length) send("dj_loop", { deck: i, beats: sizes[j], slip: lp.slip });
   }
-  function beatJump(n) { const b = $(`#djJump [data-jump="${n}"]`); if (b) flash(b); send("dj_jump", { beats: n }); }
-  function djReset() {
-    const f = $("#djFilter"); f.value = 0; paintRange(f);
-    $$("[data-iso]").forEach((el, i) => { el.value = 1; paintRange(el); $(`[data-isov="${i}"]`).textContent = "100%"; });
-    $$("[data-kill]").forEach((b) => b.classList.remove("on"));
-    send("dj_reset");
+  const killMom = [[false, false, false], [false, false, false]];
+  function killPress(i, band, down, momentary = false) {
+    const b = $(`[data-kill="${band}"]`, stripEl(i)); if (!b) return;
+    if (down) {
+      killMom[i][band] = momentary;
+      const on = momentary ? true : !b.classList.contains("on");
+      b.classList.toggle("on", on); send("dj_kill", { deck: i, band, on });
+    } else if (killMom[i][band]) { killMom[i][band] = false; b.classList.remove("on"); send("dj_kill", { deck: i, band, on: false }); }
   }
-  $$("[data-loopsz]").forEach((b) => b.addEventListener("click", () => loopResize(+b.dataset.loopsz)));
-  $("#loopOff").addEventListener("click", () => send("dj_loop_off"));
-  $("#djJump").addEventListener("click", (ev) => { const b = ev.target.closest("[data-jump]"); if (b) beatJump(+b.dataset.jump); });
-  $("#djReset").addEventListener("click", djReset);
+  function setPitchRange(i, r) {
+    pRange[i] = r; store.set("pRange" + i, String(r));
+    const pf = $('[data-k="pitch"]', dkEl(i)); pf.min = -r; pf.max = r;
+    $('[data-f="prange"]', dkEl(i)).textContent = `±${r}%`;
+    const d = DJ?.decks?.[i];
+    if (d && Math.abs(d.pitch - 1) * 100 > r) send("dj_pitch", { deck: i, v: 1 + Math.sign(d.pitch - 1) * r / 100 });
+    paintRange(pf);
+  }
+  function setLmode(i, m) {
+    lmode[i] = m; store.set("lmode" + i, m);
+    $$("[data-lm]", dkEl(i)).forEach((b) => b.classList.toggle("on", b.dataset.lm === m));
+    midiLeds();
+  }
+  function deckAction(i, f, arg, down = true, shift = false) {
+    const d = DJ?.decks?.[i];
+    switch (f) {
+      case "loop": loopPress(i, +arg, down, shift); return;
+      case "kill": killPress(i, +arg, down, shift); return;
+      case "nudge": send("dj_bend", { deck: i, v: down ? 0.04 * +arg : 0 }); return;
+    }
+    if (!down) return;
+    switch (f) {
+      case "play": send("dj_play", { deck: i }); break;
+      case "cuebtn": send("dj_cuebtn", { deck: i }); break;
+      case "sync": send("dj_sync", { deck: i, on: !d?.sync }); break;
+      case "eject": send("dj_eject", { deck: i }); break;
+      case "tap": tapDeck(i); break;
+      case "half": send("dj_bpm_scale", { deck: i, f: 0.5 }); break;
+      case "double": send("dj_bpm_scale", { deck: i, f: 2 }); break;
+      case "bpmauto": taps[i].length = 0; send("dj_bpm", { deck: i, bpm: null }); break;
+      case "hc": { const b = $$("[data-hc]", dkEl(i))[+arg]; if (b) flash(b); send(shift ? "dj_cue_clear" : "dj_cue", { deck: i, i: +arg }); break; }
+      case "loff": rollHeld[i] = null; send("dj_loop_off", { deck: i }); break;
+      case "lhalf": loopResize(i, 0.5); break;
+      case "ldouble": loopResize(i, 2); break;
+      case "lmode": setLmode(i, lmode[i] === "roll" ? "loop" : "roll"); break;
+      case "jump": { const b = $(`[data-jump="${arg}"]`, dkEl(i)); if (b) flash(b); send("dj_jump", { deck: i, beats: +arg }); break; }
+      case "hp": send("dj_hp", { deck: i, on: !d?.hp }); break;
+      case "prange": setPitchRange(i, pRange[i] === 8 ? 16 : 8); break;
+    }
+  }
   (() => {
-    const box = $("#loopBtns");
-    box.addEventListener("pointerdown", (ev) => { const b = ev.target.closest("[data-beats]"); if (!b) return; ev.preventDefault();
-      try { b.setPointerCapture(ev.pointerId); } catch {} b._down = true; loopDown(b); });
-    const up = (ev) => { const b = ev.target.closest("[data-beats]"); if (b) loopUp(b); };
-    box.addEventListener("pointerup", up); box.addEventListener("pointercancel", up); box.addEventListener("lostpointercapture", up);
-  })();
-  (() => {
-    const box = $("#djCues");
-    let timer = null;
+    const box = $("#djTable");
+    const target = (ev) => {
+      const b = ev.target.closest("button"); const dk = b && b.closest("[data-deck]");
+      return b && dk ? [b, +dk.dataset.deck] : [null, null];
+    };
     box.addEventListener("pointerdown", (ev) => {
-      const b = ev.target.closest("[data-cue]"); if (!b || ev.button === 2) return;
-      timer = setTimeout(() => { timer = null; b._long = true; send("dj_cue_clear", { i: +b.dataset.cue }); }, 650);
+      if (ev.button !== 0) return;
+      const [b, i] = target(ev); if (!b) return;
+      if (b.dataset.lb || b.dataset.nudge) {
+        ev.preventDefault(); try { b.setPointerCapture(ev.pointerId); } catch {}
+        b._held = true;
+        if (b.dataset.lb) deckAction(i, "loop", b.dataset.lb, true); else deckAction(i, "nudge", b.dataset.nudge, true);
+      } else if (b.dataset.f === "tap") { ev.preventDefault(); tapDeck(i); }
     });
-    box.addEventListener("pointerup", (ev) => {
-      const b = ev.target.closest("[data-cue]"); if (!b) return;
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (b._long) { b._long = false; return; }
-      if (ev.button === 0) { flash(b); send("dj_cue", { i: +b.dataset.cue }); }
+    const up = (ev) => {
+      const [b, i] = target(ev); if (!b || !b._held) return; b._held = false;
+      if (b.dataset.lb) deckAction(i, "loop", b.dataset.lb, false);
+      else if (b.dataset.nudge) deckAction(i, "nudge", b.dataset.nudge, false);
+    };
+    box.addEventListener("pointerup", up); box.addEventListener("pointercancel", up); box.addEventListener("lostpointercapture", up);
+    box.addEventListener("click", (ev) => {
+      const [b, i] = target(ev); if (!b) return;
+      if (b.dataset.hc) deckAction(i, "hc", b.dataset.hc);
+      else if (b.dataset.jump) deckAction(i, "jump", b.dataset.jump);
+      else if (b.dataset.kill) deckAction(i, "kill", b.dataset.kill, true);
+      else if (b.dataset.lm) setLmode(i, b.dataset.lm);
+      else if (b.dataset.f && b.dataset.f !== "tap") deckAction(i, b.dataset.f);
     });
-    box.addEventListener("pointercancel", () => { clearTimeout(timer); timer = null; });
-    box.addEventListener("contextmenu", (ev) => { const b = ev.target.closest("[data-cue]"); if (!b) return; ev.preventDefault(); send("dj_cue_clear", { i: +b.dataset.cue }); });
+    box.addEventListener("contextmenu", (ev) => {
+      const [b, i] = target(ev); if (!b?.dataset.hc) return;
+      ev.preventDefault(); deckAction(i, "hc", b.dataset.hc, true, true);
+    });
   })();
   $("#djTrans").addEventListener("click", (ev) => { const b = ev.target.closest("[data-trans]"); if (b) { flash(b); send("dj_transition", { kind: b.dataset.trans }); } });
-  // 탭 템포
-  let taps = [];
-  function tap() {
-    const now = performance.now();
-    const b = $("#tapBtn"); b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 80);
-    if (taps.length && now - taps[taps.length - 1] > 2000) taps = [];
-    taps.push(now); if (taps.length > 12) taps.shift();
-    if (taps.length >= 4) {
-      const iv = (taps[taps.length - 1] - taps[0]) / (taps.length - 1);
-      const bpm = Math.round((60000 / iv) * 10) / 10;
-      $("#djBpm").textContent = bpm.toFixed(1); $("#djBpmSrc").textContent = "탭으로 맞춤";
-      send("dj_bpm", { bpm });
-    } else $("#djBpmSrc").textContent = `${4 - taps.length}번 더…`;
-  }
-  $("#tapBtn").addEventListener("pointerdown", (ev) => { ev.preventDefault(); tap(); });
-  $$("[data-bpmscale]").forEach((b) => b.addEventListener("click", () => send("dj_bpm_scale", { f: +b.dataset.bpmscale })));
-  $("#bpmAuto").addEventListener("click", () => { taps = []; send("dj_bpm", { bpm: null }); });
   $("#recBtn").addEventListener("click", () => send(S?.player?.dj?.rec?.on ? "rec_stop" : "rec_start"));
   $("#recList").addEventListener("click", (ev) => {
     const b = ev.target.closest("[data-recdel]"); if (!b) return;
     if (confirm(`녹음 파일 ‘${b.dataset.recdel}’을(를) 지울까요? 되돌릴 수 없어요.`)) send("rec_delete", { name: b.dataset.recdel });
   });
   $("#sbToggle").addEventListener("change", (ev) => send("sponsorblock", { on: ev.target.checked }));
-  // 키보드: 1~8 루프, QWER 핫큐, T 탭, [ ] 루프 길이, ← → 비트 점프
-  const djHeld = new Set();
+  $$("[data-zoom]").forEach((b) => b.addEventListener("click", () => {
+    waveZoom = Math.min(24, Math.max(3, waveZoom * (+b.dataset.zoom > 0 ? 1.5 : 1 / 1.5)));
+    store.set("waveZoom", String(waveZoom));
+  }));
+
+  // ---- 키보드 (DJ 탭): A = Z CUE · X 재생 · C SYNC · 1~4 핫큐 / B = M CUE · , 재생 · . SYNC · 7~0 핫큐 / ← → 크로스페이더
+  const DJ_KEYS = { z: [0, "cuebtn"], x: [0, "play"], c: [0, "sync"], 1: [0, "hc", 0], 2: [0, "hc", 1], 3: [0, "hc", 2], 4: [0, "hc", 3],
+    m: [1, "cuebtn"], ",": [1, "play"], ".": [1, "sync"], 7: [1, "hc", 0], 8: [1, "hc", 1], 9: [1, "hc", 2], 0: [1, "hc", 3] };
   function djKey(ev, down) {
     const k = ev.key.toLowerCase();
-    const extra = { "[": () => loopResize(0.5), "]": () => loopResize(2),
-      arrowleft: () => beatJump(ev.shiftKey ? -16 : -4), arrowright: () => beatJump(ev.shiftKey ? 16 : 4) }[k];
-    if (extra) { ev.preventDefault(); if (down && !ev.repeat) extra(); return; }
-    let b = null;
-    if (/^[1-8]$/.test(k)) b = $$("#loopBtns [data-beats]")[+k - 1];
-    const ci = "qwer".indexOf(k);
-    if (!b && ci < 0 && k !== "t") return;
+    if (k === "arrowleft" || k === "arrowright") {
+      ev.preventDefault();
+      if (!down) return;
+      const cur = +$("#djXf").value, step = ev.shiftKey ? 2 : 0.25;
+      const v = Math.max(-1, Math.min(1, cur + (k === "arrowleft" ? -step : step)));
+      $("#djXf").value = v; paintRange($("#djXf")); send("dj_xf", { v });
+      return;
+    }
+    if (k === "t") { ev.preventDefault(); if (down && !ev.repeat) tapDeck(DJ?.main ?? 0); return; }
+    const a = DJ_KEYS[k]; if (!a) return;
     ev.preventDefault();
-    if (down) {
-      if (ev.repeat || djHeld.has(k)) return;
-      djHeld.add(k);
-      if (k === "t") tap();
-      else if (b) { b._down = true; loopDown(b); }
-      else { const c = $$("#djCues [data-cue]")[ci]; flash(c); send(ev.shiftKey ? "dj_cue_clear" : "dj_cue", { i: ci }); }
-    } else {
-      djHeld.delete(k);
-      if (b) loopUp(b);
+    if (down && !ev.repeat) deckAction(a[0], a[1], a[2], true, ev.shiftKey);
+  }
+
+  // ---- 트랙 목록 (대기열 / 검색 → A·B 데크에 올리기)
+  let brTab = "queue", brResults = [], brWant = false;
+  function renderBrowser() {
+    const ul = $("#brList"); if (!ul) return;
+    const items = brTab === "queue" ? (S?.player?.queue || []) : brResults;
+    const sig = brTab + "|" + items.map((t) => (t.qid || t.title) + (t.duration || "")).join("|");
+    $$("#brTabs button").forEach((b) => b.classList.toggle("on", b.dataset.br === brTab));
+    if (ul.dataset.sig === sig) return;
+    ul.dataset.sig = sig;
+    ul.innerHTML = items.length ? items.map((t, idx) => `<li>${t.thumb ? `<img src="${esc(t.thumb)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : `<span class="noimg">🔗</span>`}
+        <div class="bt"><b title="${esc(t.title)}">${esc(t.title)}</b><small>${esc(t.author || "")}${t.duration ? " · " + fmt(t.duration) : ""}</small></div>
+        <button type="button" class="btn small ld" data-ld="0" data-idx="${idx}" title="데크 A에 올리기">A</button><button type="button" class="btn small ld" data-ld="1" data-idx="${idx}" title="데크 B에 올리기">B</button></li>`).join("")
+      : `<li class="empty"><small>${brTab === "queue" ? "대기열이 비어 있어요. 검색 탭에서 곡을 찾아 데크에 바로 올리세요." : "위 칸에 곡 이름이나 링크를 넣어 검색하세요."}</small></li>`;
+  }
+  function onSearch(m) {
+    if (!brWant) return false;
+    brWant = false; brResults = m.results || []; brTab = "search";
+    $("#brList").dataset.sig = ""; renderBrowser();
+    if (!brResults.length) $("#brList").innerHTML = `<li class="empty"><small>결과가 없어요.</small></li>`;
+    $("#results").hidden = true;     // 위쪽 검색 결과와 번호가 섞이지 않게
+    return true;
+  }
+  $$("#brTabs button").forEach((b) => b.addEventListener("click", () => { brTab = b.dataset.br; renderBrowser(); if (brTab === "search") $("#brQ").focus(); }));
+  $("#brForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const q = $("#brQ").value.trim(); if (!q) return;
+    brTab = "search";
+    if (/^https?:\/\//i.test(q)) { brResults = [{ title: q, author: "링크", _query: q }]; renderBrowser(); return; }
+    if (send("search", { query: q })) { brWant = true; brResults = []; $("#brList").dataset.sig = ""; $("#brList").innerHTML = `<li class="empty"><small>검색 중…</small></li>`; renderBrowser(); }
+  });
+  $("#brList").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-ld]"); if (!b) return;
+    const deck = +b.dataset.ld, idx = +b.dataset.idx;
+    const items = brTab === "queue" ? (S?.player?.queue || []) : brResults, t = items[idx];
+    if (!t) return;
+    flash(b);
+    if (brTab === "queue") send("dj_load", { deck, src: "queue", qid: t.qid });
+    else if (t._query) send("dj_load", { deck, src: "query", query: t._query });
+    else send("dj_load", { deck, src: "search", index: idx });
+    toast(`💿 데크 ${AB[deck]}에 올리는 중…`);
+  });
+
+  // ---- 파형 그리기 (스크롤 파형 2개 + 데크별 전체 파형)
+  const WCOL = ["#2f7bff", "#ff9a1f", "#f4f4ff"];
+  function fit(cv) {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+    if (w && h && (cv.width !== w || cv.height !== h)) { cv.width = w; cv.height = h; cv._ov = null; }
+    return dpr;
+  }
+  const djPos = (d) => {
+    let p = d.pos + (d.speed || 0) * (performance.now() - djAt) / 1000;
+    const lp = d.loop;
+    if (lp?.on && lp.end != null && d.base_bpm) { const len = lp.beats * 60 / d.base_bpm; if (p > lp.end) p = lp.end - len + ((p - lp.end) % len); }
+    return Math.max(0, p);
+  };
+  function drawBands(ctx, w, x0, x1, step, tAt, H, scale) {
+    const mid = H / 2;
+    [[0, 0.95], [1, 0.7], [2, 0.42]].forEach(([band, k]) => {
+      ctx.beginPath();
+      for (let x = x0; x < x1; x += step) {
+        const t = tAt(x); if (t < 0 || t >= w.dur) continue;
+        const v = (w.data[Math.floor(t * w.fps) * 3 + band] || 0) / 255 * k * scale;
+        if (v > 0.01) ctx.rect(x, mid - v * mid, step, v * mid * 2);
+      }
+      ctx.fillStyle = WCOL[band]; ctx.globalAlpha = 0.88; ctx.fill();
+    });
+    ctx.globalAlpha = 1;
+  }
+  function note(ctx, txt, dpr, H) { ctx.fillStyle = "rgba(255,255,255,.35)"; ctx.font = `${12 * dpr}px system-ui, sans-serif`; ctx.fillText(txt, 34 * dpr, H / 2 + 4 * dpr); }
+  function drawScroll(i, d) {
+    const cv = $("#wv" + i); if (!cv) return;
+    const dpr = fit(cv), W = cv.width, H = cv.height, ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, W, H);
+    cv.parentElement.classList.toggle("main", !!d?.main);
+    if (!d?.track) { note(ctx, `데크 ${AB[i]} 비어 있음`, dpr, H); return; }
+    const w = d.wave && waves.get(d.wave);
+    const pos = djPos(d), span = waveZoom, pps = W / span, t0 = pos - span / 2;
+    if (w) drawBands(ctx, w, 0, W, Math.max(1, Math.round(2 * dpr)), (x) => t0 + x / pps, H, 1);
+    else note(ctx, d.loading ? "불러오는 중…" : d.analyzing ? "파형 분석 중…" : d.track.live ? "라이브 — 파형 없음" : "파형 없음", dpr, H);
+    // 비트 그리드 (4박마다 진하게)
+    if (d.base_bpm && d.offset != null) {
+      const per = 60 / d.base_bpm;
+      let k = Math.ceil((t0 - d.offset) / per);
+      for (let tb = d.offset + k * per; tb < t0 + span; tb += per, k++) {
+        if (tb < 0) continue;
+        const bar = ((k % 4) + 4) % 4 === 0;
+        ctx.fillStyle = bar ? "rgba(255,255,255,.6)" : "rgba(255,255,255,.2)";
+        ctx.fillRect(Math.round((tb - t0) * pps), 0, Math.max(1, dpr), bar ? H : H * 0.16);
+        if (!bar) ctx.fillRect(Math.round((tb - t0) * pps), H * 0.84, Math.max(1, dpr), H * 0.16);
+      }
+      if (d.loop?.on) {
+        const len = d.loop.beats * per, end = d.loop.end ?? pos;
+        ctx.fillStyle = "rgba(46,230,107,.2)"; ctx.fillRect((end - len - t0) * pps, 0, len * pps, H);
+        ctx.fillStyle = "#2ee66b"; ctx.fillRect((end - len - t0) * pps, 0, dpr, H); ctx.fillRect((end - t0) * pps - dpr, 0, dpr, H);
+      }
+    }
+    // 핫큐 · CUE 표시
+    (d.cues || []).forEach((c, j) => {
+      if (c == null) return; const x = (c - t0) * pps; if (x < -10 || x > W + 10) return;
+      ctx.fillStyle = `hsl(${CUE_HUES[j]} 85% 55%)`; ctx.fillRect(x, 0, Math.max(2, 1.5 * dpr), H);
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 10 * dpr, 0); ctx.lineTo(x, 10 * dpr); ctx.fill();
+    });
+    if (d.cue_pt != null) { const x = (d.cue_pt - t0) * pps; ctx.fillStyle = "#ffb020"; ctx.beginPath(); ctx.moveTo(x - 6 * dpr, H); ctx.lineTo(x + 6 * dpr, H); ctx.lineTo(x, H - 9 * dpr); ctx.fill(); }
+    ctx.fillStyle = "#ff3b5c"; ctx.fillRect(W / 2 - dpr, 0, 2 * dpr, H);   // 재생 위치 (가운데)
+  }
+  function drawOverview(i, d) {
+    const el = dkEl(i); if (!el) return;
+    const cv = $('[data-c="ov"]', el), dpr = fit(cv), W = cv.width, H = cv.height, ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, W, H);
+    if (!d?.track || !W) return;
+    const w = d.wave && waves.get(d.wave);
+    const dur = d.track.duration || w?.dur || 0;
+    if (w) {
+      if (!cv._ov || cv._ovKey !== d.wave) {     // 전체 파형은 곡/크기가 바뀔 때만 다시 그림
+        const off = document.createElement("canvas"); off.width = W; off.height = H;
+        drawBands(off.getContext("2d"), w, 0, W, 1, (x) => (x / W) * (dur || w.dur), H, 0.95);
+        cv._ov = off; cv._ovKey = d.wave;
+      }
+      ctx.drawImage(cv._ov, 0, 0);
+    } else { ctx.fillStyle = "rgba(255,255,255,.1)"; ctx.fillRect(0, H / 2 - dpr, W, 2 * dpr); }
+    if (!dur) return;
+    const x = Math.min(W, (djPos(d) / dur) * W);
+    ctx.fillStyle = "rgba(0,0,0,.5)"; ctx.fillRect(0, 0, x, H);
+    (d.cues || []).forEach((c, j) => { if (c == null) return; ctx.fillStyle = `hsl(${CUE_HUES[j]} 85% 55%)`; ctx.fillRect((c / dur) * W, 0, Math.max(2, dpr * 1.5), H); });
+    ctx.fillStyle = "#fff"; ctx.fillRect(x - dpr, 0, 2 * dpr, H);
+  }
+  function drawDJ() {
+    requestAnimationFrame(drawDJ);
+    if (tab !== "dj" || document.hidden || !DJ || !$("#dk0")) return;
+    [0, 1].forEach((i) => {
+      const d = DJ.decks?.[i];
+      drawScroll(i, d); drawOverview(i, d);
+      const el = dkEl(i);
+      if (d?.track) {
+        const p = djPos(d), dur = d.track.duration;
+        T(el, "time", fmt(p)); T(el, "remain", dur ? "-" + fmt(Math.max(0, dur - p)) : "");
+        el.classList.toggle("ending", !!(dur && d.playing && dur - p < 30));
+      } else { T(el, "time", "-:--"); T(el, "remain", ""); el.classList.remove("ending"); }
+    });
+    const vu = $("#djVu i"); if (vu) vu.style.height = Math.min(100, Math.sqrt(DJ.level || 0) * 100) + "%";
+  }
+  requestAnimationFrame(drawDJ);
+
+  // ---- 헤드폰 (미리 듣기): 서버의 CUE 버스를 이 브라우저로 받아서 재생
+  const HP = { on: false, ctx: null, node: null, gain: null, ws: null };
+  async function hpStart() {
+    if (!S?.guild) { toast("서버를 먼저 골라 주세요.", "error"); return; }
+    if (!window.AudioWorkletNode) { toast("이 브라우저는 헤드폰 기능을 지원하지 않아요. 크롬/엣지에서 열어 주세요.", "error"); return; }
+    try {
+      HP.ctx = new AudioContext({ sampleRate: 24000, latencyHint: "interactive" });
+      await HP.ctx.audioWorklet.addModule("/static/hp-worklet.js");
+      HP.node = new AudioWorkletNode(HP.ctx, "hp-player", { numberOfOutputs: 1, outputChannelCount: [2] });
+      HP.gain = HP.ctx.createGain(); HP.gain.gain.value = +$("#djHpVol").value;
+      HP.node.connect(HP.gain).connect(HP.ctx.destination);
+    } catch (e) { toast("헤드폰 오디오를 시작하지 못했어요.", "error"); hpStop(); return; }
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const ws2 = HP.ws = new WebSocket(`${proto}://${location.host}/ws/hp?guild=${encodeURIComponent(S.guild)}`);
+    ws2.binaryType = "arraybuffer";
+    ws2.onmessage = (ev) => {
+      if (!HP.node || typeof ev.data === "string") return;
+      const i16 = new Int16Array(ev.data), f = new Float32Array(i16.length);
+      for (let k = 0; k < i16.length; k++) f[k] = i16[k] / 32768;
+      HP.node.port.postMessage(f, [f.buffer]);
+    };
+    ws2.onclose = () => { if (HP.on && HP.ws === ws2) { hpStop(); toast("헤드폰 연결이 끊겼어요.", "error"); } };
+    HP.on = true;
+    $("#hpBtn").innerHTML = "🎧 헤드폰<br>끄기"; $("#hpBtn").classList.add("on");
+    toast("🎧 헤드폰 켬 · 믹서에서 🎧 켠 데크가 이 브라우저로만 나와요 (CUE↔MST 노브로 섞기)", "ok");
+    if (HP.ctx.setSinkId && navigator.mediaDevices?.enumerateDevices) {
+      try {
+        const outs = (await navigator.mediaDevices.enumerateDevices()).filter((x) => x.kind === "audiooutput" && x.deviceId && x.deviceId !== "default");
+        const sel = $("#hpOut");
+        sel.innerHTML = `<option value="">기본 출력 장치</option>` + outs.map((o, n) => `<option value="${esc(o.deviceId)}">${esc(o.label || "출력 장치 " + (n + 1))}</option>`).join("");
+        sel.hidden = outs.length < 2;
+      } catch {}
     }
   }
+  function hpStop() {
+    HP.on = false;
+    const w = HP.ws; HP.ws = null;
+    try { w?.close(); } catch {}
+    try { HP.ctx?.close(); } catch {}
+    HP.ctx = HP.node = HP.gain = null;
+    $("#hpBtn").innerHTML = "🎧 헤드폰<br>켜기"; $("#hpBtn").classList.remove("on"); $("#hpOut").hidden = true;
+  }
+  window.__dj = { waves, deckAction, get DJ() { return DJ; } };   // 테스트용
+
   // 재생목록
   function renderPlaylists(pls) {
     const ul = $("#plList");
@@ -834,28 +1210,50 @@
   function buildMidiActs() {
     const A = [];
     const add = (id, label, group, kind = "btn") => A.push({ id, label, group, kind });
-    add("play", "재생 / 일시정지", "재생"); add("next", "다음 곡", "재생"); add("prev", "이전 곡", "재생");
-    add("shift", "SHIFT (누르는 동안)", "재생");
-    add("vol", "볼륨", "노브 · 페이더", "knob"); add("filter", "필터 (LPF ↔ HPF)", "노브 · 페이더", "knob");
-    ["LOW", "MID", "HIGH"].forEach((n, i) => add("iso" + i, `아이솔레이터 ${n}`, "노브 · 페이더", "knob"));
-    add("speed", "속도", "노브 · 페이더", "knob"); add("pitch", "피치", "노브 · 페이더", "knob");
-    add("filter_reset", "필터·아이솔레이터 초기화", "노브 · 페이더");
-    ["LOW", "MID", "HIGH"].forEach((n, i) => add("kill" + i, `KILL ${n}`, "KILL"));
-    (catalog.loop_beats || []).forEach((b) => add("loop:" + b, `루프 ${BEAT_LABEL[b] || b}박`, "루프"));
-    add("loop_off", "루프 끄기", "루프"); add("loop_half", "루프 길이 ½", "루프"); add("loop_double", "루프 길이 ×2", "루프");
-    add("roll_mode", "루프 ↔ 롤 모드 바꾸기", "루프");
-    [-16, -4, -1, 1, 4, 16].forEach((n) => add("jump:" + n, `비트 점프 ${n > 0 ? "+" : ""}${n}박`, "비트 점프"));
-    [0, 1, 2, 3].forEach((i) => add("cue" + i, `핫큐 ${i + 1}`, "핫큐"));
-    (catalog.transitions || []).forEach((t) => add("trans:" + t.key, t.label, "전환"));
-    add("tap", "TAP 템포", "BPM"); add("bpm_half", "BPM ÷2", "BPM"); add("bpm_double", "BPM ×2", "BPM");
-    add("rec", "녹음 시작 / 멈춤", "녹음");
+    add("play", "재생 / 일시정지 (ON AIR)", "공통"); add("next", "다음 곡", "공통"); add("prev", "이전 곡", "공통");
+    add("shift", "SHIFT (누르는 동안)", "공통"); add("rec", "녹음 시작 / 멈춤", "공통");
+    add("xf", "크로스페이더", "공통", "knob"); add("vol", "마스터 볼륨", "공통", "knob");
+    add("hpmix", "헤드폰 CUE↔MASTER", "공통", "knob"); add("hpvol", "헤드폰 볼륨", "공통", "knob");
+    (catalog.transitions || []).forEach((t) => add("trans:" + t.key, "전환: " + t.label, "공통"));
+    [0, 1].forEach((i) => {
+      const g = `데크 ${AB[i]}`, p = "ab"[i] + ".";
+      add(p + "play", `${AB[i]} 재생 / 멈춤`, g); add(p + "cuebtn", `${AB[i]} CUE`, g); add(p + "sync", `${AB[i]} SYNC`, g);
+      add(p + "pitch", `${AB[i]} 피치 페이더`, g, "knob"); add(p + "jog", `${AB[i]} 조그 휠 (엔코더)`, g, "knob");
+      add(p + "nudge:-1", `${AB[i]} 살짝 느리게 (누르는 동안)`, g); add(p + "nudge:1", `${AB[i]} 살짝 빠르게 (누르는 동안)`, g);
+      add(p + "fader", `${AB[i]} 채널 페이더`, g, "knob"); add(p + "filter", `${AB[i]} 필터`, g, "knob");
+      ["LOW", "MID", "HIGH"].forEach((n, b) => add(p + "iso" + b, `${AB[i]} EQ ${n}`, g, "knob"));
+      ["LOW", "MID", "HIGH"].forEach((n, b) => add(p + "kill:" + b, `${AB[i]} KILL ${n}`, g));
+      add(p + "hp", `${AB[i]} 헤드폰 CUE 🎧`, g);
+      [0, 1, 2, 3].forEach((j) => add(p + "hc:" + j, `${AB[i]} 핫큐 ${j + 1}`, g));
+      (catalog.loop_beats || []).forEach((b) => add(p + "loop:" + b, `${AB[i]} 루프 ${BEAT_LABEL[b] || b}박`, g));
+      add(p + "loff", `${AB[i]} 루프 끄기`, g); add(p + "lhalf", `${AB[i]} 루프 ½`, g); add(p + "ldouble", `${AB[i]} 루프 ×2`, g);
+      add(p + "lmode", `${AB[i]} 루프 ↔ 롤`, g);
+      [-16, -4, -1, 1, 4, 16].forEach((n) => add(p + "jump:" + n, `${AB[i]} 비트 점프 ${n > 0 ? "+" : ""}${n}`, g));
+      add(p + "tap", `${AB[i]} TAP`, g); add(p + "half", `${AB[i]} BPM ÷2`, g); add(p + "double", `${AB[i]} BPM ×2`, g);
+      add(p + "eject", `${AB[i]} 비우기`, g);
+    });
     ACTS = A;
+    migrateMidiMap();
   }
-  const KNOB_EL = {
-    vol: () => $("#vol"), filter: () => $("#djFilter"),
-    iso0: () => $('[data-iso="0"]'), iso1: () => $('[data-iso="1"]'), iso2: () => $('[data-iso="2"]'),
-    speed: () => $('[data-fx="speed"]'), pitch: () => $('[data-fx="pitch"]'),
-  };
+  // 예전(데크 하나) 매핑 id → 데크 A
+  const OLD_IDS = { cue0: "a.hc:0", cue1: "a.hc:1", cue2: "a.hc:2", cue3: "a.hc:3", kill0: "a.kill:0", kill1: "a.kill:1", kill2: "a.kill:2",
+    loop_off: "a.loff", loop_half: "a.lhalf", loop_double: "a.ldouble", roll_mode: "a.lmode", tap: "a.tap", bpm_half: "a.half", bpm_double: "a.double",
+    filter: "a.filter", iso0: "a.iso0", iso1: "a.iso1", iso2: "a.iso2", pitch: "a.pitch" };
+  function migrateMidiMap() {
+    let n = 0;
+    for (const b of Object.values(midi.map)) {
+      const to = OLD_IDS[b.a] || (/^(loop|jump):/.test(b.a) ? "a." + b.a : null);
+      if (to && actById(to)) { b.a = to; n++; }
+    }
+    if (n) store.set("midiMap", JSON.stringify(midi.map));
+  }
+  const parseAct = (id) => { const r = /^([ab])\.(\w+)(?::(.+))?$/.exec(id); return r ? [r[1] === "a" ? 0 : 1, r[2], r[3]] : null; };
+  function knobEl(id) {
+    const g = { xf: "#djXf", vol: "#vol", hpmix: "#djHpMix", hpvol: "#djHpVol" }[id];
+    if (g) return $(g);
+    const a = parseAct(id); if (!a) return null;
+    return a[1] === "pitch" ? $('[data-k="pitch"]', dkEl(a[0])) : $(`[data-k="${a[1]}"]`, stripEl(a[0]));
+  }
 
   function parseMidi(d) {
     const st = d[0] & 0xf0, ch = d[0] & 0x0f;
@@ -927,50 +1325,48 @@
   window.__djMidi = onMidi; // 테스트용
 
   function djPress(id, down) {
-    const dj = S?.player?.dj;
+    const a = parseAct(id);
+    if (a) { deckAction(a[0], a[1], a[2], down, midi.shift); return; }
     const [base, arg] = id.split(":");
     if (id === "shift") { midi.shift = down; midiLeds(); return; }
-    if (base === "loop") {
-      const b = $(`#loopBtns [data-beats="${arg}"]`); if (!b) return;
-      if (down) { b._down = true; loopDown(b, midi.shift ? loopMode !== "roll" : loopMode === "roll"); } else loopUp(b);
-      return;
-    }
-    if (/^kill\d$/.test(id)) {
-      const i = +id[4], b = $(`[data-kill="${i}"]`);
-      if (down) {
-        b._mom = midi.shift;   // SHIFT 누른 채면 누르는 동안만
-        const on = b._mom ? true : !b.classList.contains("on");
-        b.classList.toggle("on", on); send("dj_kill", { band: i, on });
-      } else if (b._mom) { b._mom = false; b.classList.remove("on"); send("dj_kill", { band: i, on: false }); }
-      return;
-    }
     if (!down) return;
-    if (/^cue\d$/.test(id)) {
-      const i = +id[3]; flash($$("#djCues [data-cue]")[i]);
-      send(midi.shift ? "dj_cue_clear" : "dj_cue", { i });
-      return;
-    }
     switch (base) {
       case "play": send("toggle_pause"); break;
       case "next": send("skip"); break;
       case "prev": send("previous"); break;
-      case "filter_reset": djReset(); break;
-      case "loop_off": send("dj_loop_off"); break;
-      case "loop_half": loopResize(0.5); break;
-      case "loop_double": loopResize(2); break;
-      case "roll_mode": setLoopMode(loopMode === "roll" ? "loop" : "roll"); break;
-      case "jump": beatJump(+arg); break;
       case "trans": { const b = $(`#djTrans [data-trans="${arg}"]`); if (b) flash(b); send("dj_transition", { kind: arg }); break; }
-      case "tap": tap(); break;
-      case "bpm_half": send("dj_bpm_scale", { f: 0.5 }); break;
-      case "bpm_double": send("dj_bpm_scale", { f: 2 }); break;
-      case "rec": send(dj?.rec?.on ? "rec_stop" : "rec_start"); break;
+      case "rec": send(S?.player?.dj?.rec?.on ? "rec_stop" : "rec_start"); break;
     }
+  }
+
+  // 조그 휠: 재생 중이면 돌리는 동안 살짝 빠르게/느리게(벤드), 멈춰 있으면 조금씩 앞뒤로 이동(SHIFT = 크게)
+  const jog = [{ acc: 0, t: null, last: null }, { acc: 0, t: null, last: null }];
+  function jogMove(b, m) {
+    const i = parseAct(b.a)[0], j = jog[i];
+    let d;
+    if (m.t === "c" && b.rel === false && j.last != null) d = m.v - j.last;   // 절대값 노브로 학습한 경우
+    else d = m.v === 0 || m.v === 64 ? 0 : m.v < 32 ? m.v : m.v > 96 ? m.v - 128 : m.v - 64;
+    j.last = m.v;
+    if (!d) return;
+    const dk = DJ?.decks?.[i]; if (!dk?.track) return;
+    j.acc += d;
+    if (j.t) return;
+    j.t = setTimeout(function flush() {
+      const n = j.acc; j.acc = 0; j.t = null;
+      const dd = DJ?.decks?.[i]; if (!dd) return;
+      if (dd.playing) {
+        send("dj_bend", { deck: i, v: Math.max(-0.12, Math.min(0.12, n * 0.01)) });
+        clearTimeout(j.rel); j.rel = setTimeout(() => send("dj_bend", { deck: i, v: 0 }), 140);
+      } else if (n) {
+        send("dj_seek", { deck: i, sec: Math.max(0, djPos(dd) + n * (midi.shift ? 0.25 : 0.03)) });
+      }
+    }, 50);
   }
 
   // 노브: 절대값(0~127) 또는 상대값(끝없이 도는 엔코더). 소프트 테이크오버로 값 튐 방지.
   function knobMove(k, b, m) {
-    const el = KNOB_EL[b.a]?.(); if (!el) return;
+    if (/\.jog$/.test(b.a)) { if (m.t === "c") jogMove(b, m); return; }
+    const el = knobEl(b.a); if (!el) return;
     const min = +el.min, max = +el.max, span = max - min;
     const cur = (+el.value - min) / span;
     const st = midi.knob.get(k) || {};
@@ -1017,7 +1413,7 @@
     }
     const k = mkey(m);
     for (const [kk, bb] of Object.entries(midi.map)) if (bb.a === act.id || kk === k || kk === mkey(m, true)) delete midi.map[kk];
-    midi.map[k] = { a: act.id };
+    midi.map[k] = /\.jog$/.test(act.id) && m.t === "c" ? { a: act.id, rel: true } : { a: act.id };
     midi.learn = null;
     if (m.t === "c") midi.ccDown.set(k, act.kind === "btn");   // 지금 누른 버튼의 떼는 신호는 무시
     midi.knob.delete(k);
@@ -1062,14 +1458,25 @@
       ins.includes(o.name.replace(/^MIDIOUT\d*\s*\(?|\)$/g, "").trim()));
   }
   function ledOn(id) {
-    const p = S?.player, dj = p?.dj;
-    const [base, arg] = id.split(":");
-    if (base === "loop") return !!(dj?.loop?.on && dj.loop.beats === +arg);
-    if (/^kill\d$/.test(id)) return !!dj?.kill?.[+id[4]];
-    if (/^cue\d$/.test(id)) return dj?.cues?.[+id[3]] != null;
+    const p = S?.player;
+    const a = parseAct(id);
+    if (a) {
+      const [i, f, arg] = a, d = DJ?.decks?.[i];
+      if (f === "lmode") return lmode[i] === "roll";
+      if (!d) return false;
+      switch (f) {
+        case "play": return !!d.playing;
+        case "cuebtn": return !!(d.track && !d.playing && d.cue_pt != null);
+        case "sync": return !!d.sync;
+        case "hp": return !!d.hp;
+        case "hc": return d.cues?.[+arg] != null;
+        case "loop": return !!(d.loop?.on && d.loop.beats === +arg);
+        case "kill": return !!d.kill?.[+arg];
+      }
+      return false;
+    }
     if (id === "play") return !!(p?.current && !p.paused);
-    if (id === "rec") return !!dj?.rec?.on;
-    if (id === "roll_mode") return loopMode === "roll";
+    if (id === "rec") return !!p?.dj?.rec?.on;
     if (id === "shift") return midi.shift;
     return false;
   }
@@ -1129,8 +1536,8 @@
   $("#midiTakeover").addEventListener("change", (ev) => { midiOpt.takeover = ev.target.checked; store.set("midiTakeover", ev.target.checked ? "1" : "0"); midi.knob.clear(); });
   $("#midiLed").addEventListener("change", (ev) => { midiOpt.led = ev.target.checked; store.set("midiLed", ev.target.checked ? "1" : "0"); midiLeds(); });
   // 4x4 패드 컨트롤러 기본 배치 (노트 36 = 왼쪽 아래)
-  const PRESET_4X4 = { 48: "cue0", 49: "cue1", 50: "cue2", 51: "cue3", 44: "loop:1", 45: "loop:2", 46: "loop:4", 47: "loop:8",
-    40: "kill0", 41: "kill1", 42: "kill2", 43: "tap", 36: "play", 37: "trans:echo", 38: "trans:brake", 39: "shift" };
+  const PRESET_4X4 = { 36: "a.play", 37: "a.cuebtn", 38: "b.cuebtn", 39: "b.play", 40: "a.sync", 41: "a.kill:0", 42: "b.kill:0", 43: "b.sync",
+    44: "a.loop:4", 45: "a.loop:1", 46: "b.loop:1", 47: "b.loop:4", 48: "a.hc:0", 49: "a.hc:1", 50: "b.hc:0", 51: "b.hc:1" };
   $("#midiPreset").addEventListener("click", () => {
     const ids = new Set(Object.values(PRESET_4X4));
     const clash = Object.entries(midi.map).filter(([k, b]) => ids.has(b.a) || (/^n/.test(k) && +k.split(":")[1] in PRESET_4X4));
@@ -1138,7 +1545,7 @@
     clash.forEach(([k]) => delete midi.map[k]);
     for (const [n, a] of Object.entries(PRESET_4X4)) if (actById(a)) midi.map[`n*:${n}`] = { a };
     saveMidiMap();
-    toast("4×4 기본 배치: 위 줄 핫큐 · 루프 1/2/4/8 · KILL·TAP · 재생/에코/브레이크/SHIFT", "ok");
+    toast("4×4 기본 배치: 왼쪽 두 줄 = 데크 A, 오른쪽 두 줄 = 데크 B (아래부터 재생·CUE / SYNC·KILL LOW / 루프 4·1 / 핫큐 1·2)", "ok");
   });
   $("#midiClear").addEventListener("click", () => {
     if (!Object.keys(midi.map).length || !confirm("MIDI 연결을 모두 지울까요?")) return;

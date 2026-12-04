@@ -7,6 +7,7 @@ Mixer     : 디스코드로 나가는 단일 AudioSource. 여러 스트림을 �
             - 효과음(SFX) 오버레이
             - 부드러운 볼륨 변화
             - 실시간 DJ 도구: 필터/아이솔레이터, 비트 루프·롤, 브레이크·스핀백·에코 아웃, 녹음 (deck.py)
+            - DJ 테이블: 데크 A/B 두 채널, 크로스페이더, 채널 페이더, 피치(가변 속도)·넛지, 헤드폰 큐 출력
 """
 from __future__ import annotations
 
@@ -54,6 +55,12 @@ class PCMStream:
         self.tempo = tempo
         self.frames_read = 0
         self.frames_produced = 0
+        # ---- 가변 속도 (턴테이블 피치 페이더처럼 속도와 음정이 같이 바뀜). 믹서가 매 프레임 정해 줌
+        self.rate = 1.0
+        self.in_samples = 0            # 지금까지 소비한 원본 샘플 수 (= 재생 위치)
+        self._buf: np.ndarray | None = None
+        self._frac = 0.0
+        self._skip = 0                 # 다음 프레임에서 앞으로 건너뛸 샘플 수 (SYNC 위상 맞춤)
         self._q: queue.Queue[bytes] = queue.Queue(maxsize=max_frames)
         self._eof = False
         self._closed = False
@@ -115,15 +122,70 @@ class PCMStream:
 
     # ---- 오디오 스레드에서 호출 ----
     def read_frame(self) -> bytes | None:
-        try:
-            f = self._q.get_nowait()
-        except queue.Empty:
+        r = self.rate
+        if self._buf is None and self._skip == 0 and abs(r - 1.0) < 1e-6:
+            try:
+                f = self._q.get_nowait()
+            except queue.Empty:
+                return None
+            self.frames_read += 1
+            self.in_samples += FRAME_SAMPLES
+            return f
+        return self._read_var(min(2.0, max(0.5, r)))
+
+    def _read_var(self, r: float) -> bytes | None:
+        """속도 r로 재생 (선형 보간 리샘플). 건너뛰기가 있으면 한 프레임 동안 크로스페이드."""
+        skip = self._skip
+        need = int(self._frac + FRAME_SAMPLES * r + skip) + 2
+        parts = [self._buf] if self._buf is not None else []
+        have = 0 if self._buf is None else len(self._buf)
+        while have < need:
+            try:
+                f = self._q.get_nowait()
+            except queue.Empty:
+                break
+            self.frames_read += 1
+            a = np.frombuffer(f, dtype=np.int16).astype(np.float32).reshape(-1, 2)
+            parts.append(a)
+            have += len(a)
+        if not parts:
             return None
-        self.frames_read += 1
-        return f
+        buf = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        if have < need:
+            if not self._eof:
+                self._buf = buf
+                return None  # 잠깐 버퍼 부족
+            if have < 2:
+                self._buf = None
+                return None
+            buf = np.concatenate([buf, np.zeros((need - have, 2), np.float32)])
+        pos = self._frac + np.arange(FRAME_SAMPLES, dtype=np.float64) * r
+        out = _lin(buf, pos)
+        if skip:
+            ramp = np.linspace(0.0, 1.0, FRAME_SAMPLES, dtype=np.float32)[:, None]
+            out = out * (1 - ramp) + _lin(buf, pos + skip) * ramp
+            self._skip = 0
+        end = self._frac + FRAME_SAMPLES * r + skip
+        used = int(end)
+        self._frac = end - used
+        self.in_samples += min(used, have)
+        self._buf = buf[used:have] if used < have else None
+        return out.reshape(-1).astype(np.int16).tobytes()
+
+    def skip(self, samples: int) -> None:
+        """앞으로 samples 만큼 건너뛰기 (다음 프레임에서 부드럽게)."""
+        self._skip = max(0, int(samples))
 
     def discard_frame(self) -> bool:
-        return self.read_frame() is not None
+        if self._buf is not None:
+            return self.read_frame() is not None
+        try:
+            self._q.get_nowait()
+        except queue.Empty:
+            return False
+        self.frames_read += 1
+        self.in_samples += FRAME_SAMPLES
+        return True
 
     @property
     def buffered(self) -> int:
@@ -131,7 +193,7 @@ class PCMStream:
 
     @property
     def finished(self) -> bool:
-        return self._eof and self._q.empty()
+        return self._eof and self._q.empty() and (self._buf is None or len(self._buf) < 2)
 
     @property
     def failed(self) -> bool:
@@ -140,7 +202,7 @@ class PCMStream:
     @property
     def position(self) -> float:
         """원곡 기준 현재 위치(초)."""
-        return self.start_pos + self.frames_read * FRAME_SEC * self.tempo
+        return self.start_pos + self.in_samples / SAMPLE_RATE * self.tempo
 
     def error_text(self) -> str:
         return " / ".join(self._err) or "알 수 없는 오류"
@@ -158,6 +220,33 @@ class PCMStream:
                 self._q.get_nowait()
         except queue.Empty:
             pass
+
+
+def _lin(buf: np.ndarray, pos: np.ndarray) -> np.ndarray:
+    i0 = pos.astype(np.int64)
+    t = (pos - i0).astype(np.float32)[:, None]
+    return buf[i0] * (1 - t) + buf[i0 + 1] * t
+
+
+class Channel:
+    """믹서의 한쪽 (물리적 데크 A 또는 B): EQ·필터, 루프, 피치, 채널 페이더, 헤드폰 큐."""
+
+    def __init__(self) -> None:
+        self.hist = deck.History(16.0)
+        self.bus = deck.BusFX()
+        self.looper = deck.Looper()
+        self.tails: list[deck.Tail] = []
+        self.pitch = 1.0      # 피치 페이더 (0.84 ~ 1.16)
+        self.bend = 0.0       # 넛지 (누르는 동안 잠깐 빠르게/느리게)
+        self.fader = 1.0      # 채널 페이더
+        self.cue = False      # 헤드폰으로 미리 듣기
+        self.paused = False   # 이 데크만 멈춤
+        self.gain = 1.0       # 마지막으로 적용한 게인 (부드럽게 바꾸기용)
+        self.idle = 0
+
+    @property
+    def rate(self) -> float:
+        return max(0.5, min(2.0, self.pitch * (1.0 + self.bend)))
 
 
 class Fade:
@@ -218,13 +307,39 @@ class Mixer(discord.AudioSource):
         self._idle = 0
         self.level = 0.0  # 최근 출력 레벨 (0~1), 패널 VU 미터용
         # ---- DJ 도구 ----
-        self.hist = deck.History(16.0)
-        self.bus = deck.BusFX()
-        self.looper = deck.Looper()
-        self.tails: list[deck.Tail] = []
         self.gate = 0             # 전환 효과가 끝날 때까지 다음 곡 진입을 늦추는 프레임 수
         self.recorder: deck.Recorder | None = None
         self.cur_frames = 0       # 지금 곡이 나온 프레임 수 (분석용)
+        # ---- DJ 테이블: 물리적 데크 A(0) / B(1). 대기열이 도는 쪽이 main, 반대쪽이 side 데크
+        self.chs = [Channel(), Channel()]
+        self.main = 0
+        self.side: PCMStream | None = None
+        self.side_fade: Fade | None = None
+        self.side_out: list[Fade] = []
+        self.side_pending: PCMStream | None = None
+        self.side_pos = 0.0
+        self.side_frames = 0
+        self.xf = 0.0             # 크로스페이더 -1(A) ~ +1(B)
+        self.xf_curve = "smooth"  # smooth | sharp
+        self.hp_sink: Callable[[bytes], None] | None = None
+        self.hp_mix = 0.0         # 헤드폰: 0 = 큐만, 1 = 마스터만
+
+    # 지금 대기열이 도는 쪽(main) 채널의 상태 (기존 단일 데크 코드와 호환)
+    @property
+    def hist(self) -> deck.History:
+        return self.chs[self.main].hist
+
+    @property
+    def bus(self) -> deck.BusFX:
+        return self.chs[self.main].bus
+
+    @property
+    def looper(self) -> deck.Looper:
+        return self.chs[self.main].looper
+
+    @property
+    def tails(self) -> list[deck.Tail]:
+        return self.chs[self.main].tails
 
     # ================= 플레이어(이벤트 루프)에서 호출 =================
     def swap(self, stream: PCMStream, fade_sec: float = 0.0, align: bool = False) -> None:
@@ -275,23 +390,103 @@ class Mixer(discord.AudioSource):
 
     def has_sound(self) -> bool:
         with self.lock:
-            return bool(self.current or self.pending or self.outgoing or self.sfx or self.tails)
+            return bool(self.current or self.pending or self.outgoing or self.sfx or self.side
+                        or any(ch.tails for ch in self.chs))
 
     # ---- DJ 도구 ----
-    def loop_on(self, beats: float, bpm: float | None, slip: bool) -> None:
+    def stream_of(self, side: int) -> PCMStream | None:
+        return self.current if side == self.main else self.side
+
+    def loop_on(self, beats: float, bpm: float | None, slip: bool, side: int | None = None) -> None:
         with self.lock:
-            if self.current is None:
+            side = self.main if side is None else side
+            ch = self.chs[side]
+            if self.stream_of(side) is None:
                 raise ValueError("재생 중인 곡이 없어요.")
             n = deck.beat_samples(beats, bpm)
-            snap = self.looper.snap if self.looper.active else self.hist.last(self.hist.n * deck.FS)
+            snap = ch.looper.snap if ch.looper.active else ch.hist.last(ch.hist.n * deck.FS)
             if len(snap) < deck.FS * 4:
                 raise ValueError("조금 더 재생된 뒤에 루프를 걸 수 있어요.")
-            self.looper.engage(snap, n, beats, slip)
+            ch.looper.engage(snap, n, beats, slip)
             self._idle = 0
 
-    def loop_off(self) -> None:
+    def loop_off(self, side: int | None = None) -> None:
         with self.lock:
-            self.looper.release()
+            self.chs[self.main if side is None else side].looper.release()
+
+    # ---- DJ 테이블: side 데크 ----
+    def load_side(self, stream: PCMStream, paused: bool = True) -> None:
+        with self.lock:
+            if self.side_pending:
+                self.side_pending.close()
+                self.side_pending = None
+            if self.side is not None:
+                self.side_out.append(Fade(self.side, 5, False))
+            ch = self.chs[1 - self.main]
+            ch.looper.cancel()
+            ch.paused = paused
+            self.side = stream
+            self.side_fade = None
+            self.side_pos = stream.start_pos
+            self.side_frames = 0
+            self._idle = 0
+
+    def side_seek(self, stream: PCMStream) -> None:
+        with self.lock:
+            if self.side_pending:
+                self.side_pending.close()
+            self.chs[1 - self.main].looper.cancel()
+            self.side_pending = stream
+            self._idle = 0
+
+    def eject_side(self) -> None:
+        with self.lock:
+            for s in [self.side, self.side_pending, *(f.stream for f in self.side_out)]:
+                if s:
+                    s.close()
+            self.side = self.side_pending = self.side_fade = None
+            self.side_out.clear()
+            self.side_pos = 0.0
+            self.chs[1 - self.main].looper.cancel()
+
+    def side_position(self) -> float:
+        with self.lock:
+            if self.side_pending:
+                return self.side_pending.start_pos
+            return self.side.position if self.side else self.side_pos
+
+    def side_playing(self) -> bool:
+        return self.side is not None and not self.chs[1 - self.main].paused
+
+    def swap_roles(self) -> None:
+        """side 데크가 대기열을 이어받음 (소리는 그대로, 역할만 바꿈)."""
+        with self.lock:
+            if self.pending:
+                self.pending.close()
+                self.pending = None
+            if self.side_pending:
+                self.side_pending.close()
+                self.side_pending = None
+            self._drop_next()
+            self.current, self.side = self.side, self.current
+            self.cur_fade, self.side_fade = self.side_fade, self.cur_fade
+            self.outgoing, self.side_out = self.side_out, self.outgoing
+            self.side_pos = self.side.position if self.side else 0.0
+            self.cur_frames, self.side_frames = self.side_frames, self.cur_frames
+            self.main = 1 - self.main
+            self.gate = 0
+
+    def phase_skip(self, side: int, samples: int) -> None:
+        with self.lock:
+            s = self.stream_of(side)
+            if s is not None:
+                s.skip(samples)
+
+    def xf_gain(self, side: int) -> float:
+        away = max(0.0, self.xf if side == 0 else -self.xf)   # 반대쪽으로 민 정도 0~1
+        if self.xf_curve == "sharp":
+            return 1.0 if away < 0.9 else max(0.0, (1.0 - away) / 0.1)
+        return math.cos(away * math.pi / 2)
 
     def transition(self, kind: str, bpm: float | None) -> None:
         """지금 곡을 전환 효과로 끝낸다 (이어서 플레이어가 다음 곡을 시작)."""
@@ -350,8 +545,11 @@ class Mixer(discord.AudioSource):
             self.cur_fade = None
             self.outgoing.clear()
             self.sfx.clear()
-            self.tails.clear()
-            self.looper.cancel()
+            self.eject_side()
+            for ch in self.chs:
+                ch.tails.clear()
+                ch.looper.cancel()
+                ch.paused = False
             self.gate = 0
 
     # ================= 내부 =================
@@ -404,10 +602,12 @@ class Mixer(discord.AudioSource):
         c = self.current
         if c is None or self.pending is not None or c.track is None or (self.looper.active and not self.looper.slip):
             return
+        if self.side_playing() or self.chs[self.main].paused:
+            return  # 두 데크로 직접 믹스하는 중엔 자동 전환 안 함
         dur = getattr(c.track, "duration", None)
         if not dur:
             return
-        remaining = (dur - c.position) / max(c.tempo, 0.01)
+        remaining = (dur - c.position) / max(c.tempo * self.chs[self.main].rate, 0.01)
         if not self._prep_fired and remaining <= self.crossfade + self.PREPARE_LEAD:
             self._prep_fired = True
             self.emit("prepare_next", c.track)
@@ -427,7 +627,7 @@ class Mixer(discord.AudioSource):
             s.close()
             return
         n = self.next
-        if n and not n.failed:  # 갭리스 전환
+        if n and not n.failed and not self.side_playing():  # 갭리스 전환
             self.next = None
             self._promote(n, 0)
             s.close()
@@ -455,70 +655,52 @@ class Mixer(discord.AudioSource):
                 log.exception("mixer error")
                 return SILENCE
 
+    def _handle_side_pending(self) -> None:
+        p = self.side_pending
+        if p is None:
+            return
+        if p.failed:
+            self.side_pending = None
+            p.close()
+            self.emit("side_failed", (p.track, p.error_text()))
+            return
+        if p.buffered < 5 and not p.finished:
+            return
+        self.side_pending = None
+        old = self.side
+        if old is not None:
+            self.side_out.append(Fade(old, 5, False))
+        self.side = p
+        self.side_fade = Fade(p, 5, True) if old is not None else None
+
     def _read(self) -> bytes:
         self._handle_pending()
+        self._handle_side_pending()
         self._auto_transition()
 
         if self.gate > 0:
             self.gate -= 1
-        lp = self.looper
+        mi = self.main
+        main_sig, busy = self._main_chain(self.chs[mi])
+        side_sig, side_busy = self._side_chain(self.chs[1 - mi])
+        busy = busy or side_busy
+
+        # ---- 채널 페이더 × 크로스페이더 → 마스터, 큐 켠 채널 → 헤드폰
         out = np.zeros(FRAME_SAMPLES * 2, dtype=np.float32)
-        busy = False
-
-        c = self.current
-        read_cur = not lp.active or lp.slip or lp.xf_in > 0
-        if c is not None and read_cur:
-            busy = True
-            self.cur_frames += 1
-            f = c.read_frame()
-            if f is None and c.finished:
-                self._current_finished()  # 다음 스트림으로 넘어갔다면 같은 틱에 바로 이어 읽기 (갭 0)
-                c = self.current
-                f = c.read_frame() if c is not None else None
-            if f is not None:
-                a = self._arr(f)
-                if self.cur_fade is not None:
-                    a *= self.cur_fade.ramp()
-                    if self.cur_fade.done:
-                        self.cur_fade = None
-                out += a
-
-        for fd in list(self.outgoing):
-            busy = True
-            f = fd.stream.read_frame()
-            if f is not None and not fd.done:
-                out += self._arr(f) * fd.ramp()
-            if fd.done or fd.stream.finished:
-                fd.stream.close()
-                self.outgoing.remove(fd)
-
-        # ---- 루프 / 롤 ----
-        if lp.active:
-            busy = True
-            lf = lp.frame()
-            if lp.xf_in > 0:
-                lp.xf_in -= 1
-                out = out * deck.FADE_OUT + lf * deck.FADE_IN
-            else:
-                out = lf
-        elif lp.release_frame is not None:
-            out = out * deck.FADE_IN + lp.release_frame * deck.FADE_OUT
-            lp.release_frame = None
-            self.hist.push(out)
-        else:
-            self.hist.push(out)
-
-        # ---- 전환 효과 꼬리 ----
-        for t in list(self.tails):
-            busy = True
-            tf = t.frame()
-            if tf is None:
-                self.tails.remove(t)
-            else:
-                out += tf
-
-        # ---- 필터 / 아이솔레이터 (FFmpeg 재시작 없이 즉시) ----
-        out = self.bus.process(out)
+        cue = None
+        for i, sig in ((mi, main_sig), (1 - mi, side_sig)):
+            ch = self.chs[i]
+            target = ch.fader * self.xf_gain(i)
+            if sig is None:
+                ch.gain = target
+                continue
+            if abs(target - ch.gain) > 1e-4:
+                out += sig * np.repeat(np.linspace(ch.gain, target, FRAME_SAMPLES, endpoint=False, dtype=np.float32), 2)
+            elif target > 0:
+                out += sig * target
+            ch.gain = target
+            if ch.cue:
+                cue = sig if cue is None else cue + sig
 
         vol_now, vol_target = self._vol_now, self.volume
         if abs(vol_target - vol_now) > 1e-4:
@@ -536,14 +718,15 @@ class Mixer(discord.AudioSource):
                 s.close()
                 self.sfx.remove(s)
 
-        if self.pending is not None:
+        if self.pending is not None or self.side_pending is not None:
             busy = True
 
         if not busy:
             self._idle += 1
             self.level = 0.0
             if self._idle == 2:
-                self.bus.reset()
+                for ch in self.chs:
+                    ch.bus.reset()
             if self._idle > self.IDLE_STOP_FRAMES:
                 return b""  # 송출 중단 (다시 재생 시 플레이어가 vc.play)
             return SILENCE
@@ -555,7 +738,124 @@ class Mixer(discord.AudioSource):
         pcm = out.astype(np.int16).tobytes()
         if self.recorder is not None:
             self.recorder.write(pcm)
+        sink = self.hp_sink
+        if sink is not None:
+            h = out if cue is None else cue * (1.0 - self.hp_mix) + out * self.hp_mix
+            h = np.clip(h, -32768, 32767).reshape(-1, 2, 2).mean(axis=1)   # 48k → 24k (데이터 절반)
+            try:
+                sink(h.astype(np.int16).tobytes())
+            except Exception:
+                pass
         return pcm
+
+    def _loop_and_tails(self, ch: Channel, out: np.ndarray, busy: bool) -> tuple[np.ndarray, bool]:
+        lp = ch.looper
+        if lp.active:
+            if not ch.paused:
+                busy = True
+                lf = lp.frame()
+                if lp.xf_in > 0:
+                    lp.xf_in -= 1
+                    out = out * deck.FADE_OUT + lf * deck.FADE_IN
+                else:
+                    out = lf
+        elif lp.release_frame is not None:
+            out = out * deck.FADE_IN + lp.release_frame * deck.FADE_OUT
+            lp.release_frame = None
+            ch.hist.push(out)
+        elif not ch.paused:
+            ch.hist.push(out)
+        for t in list(ch.tails):
+            busy = True
+            tf = t.frame()
+            if tf is None:
+                ch.tails.remove(t)
+            else:
+                out = out + tf
+        return out, busy
+
+    def _main_chain(self, ch: Channel) -> tuple[np.ndarray, bool]:
+        lp = ch.looper
+        out = np.zeros(FRAME_SAMPLES * 2, dtype=np.float32)
+        busy = False
+        rate = ch.rate
+        c = self.current
+        read_cur = not ch.paused and (not lp.active or lp.slip or lp.xf_in > 0)
+        if c is not None and read_cur:
+            busy = True
+            self.cur_frames += 1
+            c.rate = rate
+            f = c.read_frame()
+            if f is None and c.finished:
+                self._current_finished()  # 다음 스트림으로 넘어갔다면 같은 틱에 바로 이어 읽기 (갭 0)
+                c = self.current
+                if c is not None:
+                    c.rate = rate
+                f = c.read_frame() if c is not None else None
+            if f is not None:
+                a = self._arr(f)
+                if self.cur_fade is not None:
+                    a *= self.cur_fade.ramp()
+                    if self.cur_fade.done:
+                        self.cur_fade = None
+                out += a
+
+        for fd in list(self.outgoing):
+            busy = True
+            fd.stream.rate = rate
+            f = fd.stream.read_frame()
+            if f is not None and not fd.done:
+                out += self._arr(f) * fd.ramp()
+            if fd.done or fd.stream.finished:
+                fd.stream.close()
+                self.outgoing.remove(fd)
+
+        out, busy = self._loop_and_tails(ch, out, busy)
+        # ---- 필터 / 아이솔레이터 (FFmpeg 재시작 없이 즉시) ----
+        return ch.bus.process(out), busy
+
+    def _side_chain(self, ch: Channel) -> tuple[np.ndarray | None, bool]:
+        lp = ch.looper
+        s = self.side
+        if s is None and not self.side_out and not ch.tails and not lp.active:
+            ch.idle += 1
+            if ch.idle == 2:
+                ch.bus.reset()
+                ch.hist.clear()
+            return None, False
+        ch.idle = 0
+        out = np.zeros(FRAME_SAMPLES * 2, dtype=np.float32)
+        busy = False
+        rate = ch.rate
+        if s is not None and not ch.paused and (not lp.active or lp.slip or lp.xf_in > 0):
+            busy = True
+            s.rate = rate
+            f = s.read_frame()
+            if f is None and s.finished:
+                self.side_pos = s.position
+                self.side = None
+                self.side_fade = None
+                s.close()
+                self.emit("side_ended", s.track)
+            elif f is not None:
+                self.side_frames += 1
+                a = self._arr(f)
+                if self.side_fade is not None:
+                    a *= self.side_fade.ramp()
+                    if self.side_fade.done:
+                        self.side_fade = None
+                out += a
+        for fd in list(self.side_out):
+            busy = True
+            fd.stream.rate = rate
+            f = fd.stream.read_frame()
+            if f is not None and not fd.done:
+                out += self._arr(f) * fd.ramp()
+            if fd.done or fd.stream.finished:
+                fd.stream.close()
+                self.side_out.remove(fd)
+        out, busy = self._loop_and_tails(ch, out, busy)
+        return ch.bus.process(out), busy
 
     def cleanup(self) -> None:
         # discord.py가 송출 종료 시 호출. 믹서는 재사용하므로 스트림을 닫지 않는다.

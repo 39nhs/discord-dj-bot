@@ -114,81 +114,39 @@
     <div id="kitBar" class="kitbar" hidden></div>
     <div id="padGrid" class="pad-grid size-m"></div>
     <div id="djDeck" class="djdeck" hidden>
-      <div class="dj-info">
-        <div class="readout"><small>BPM</small><b id="djBpm">--</b><span id="djBpmSrc"></span></div>
-        <div class="readout"><small>KEY</small><b id="djKey">--</b><span id="djCamelot"></span></div>
-        <div class="dj-taps">
-          <button type="button" class="btn" id="tapBtn" title="박자에 맞춰 4번 이상 누르세요 (T)">TAP</button>
-          <button type="button" class="btn small" data-bpmscale="0.5" title="BPM 반으로">÷2</button>
-          <button type="button" class="btn small" data-bpmscale="2" title="BPM 두 배로">×2</button>
-          <button type="button" class="btn small ghost" id="bpmAuto" title="자동 분석 값으로">자동</button>
+      <div class="dj-waves" id="djWaves">
+        <div class="wv-row" data-deck="0"><span class="wv-id">A</span><canvas id="wv0"></canvas></div>
+        <div class="wv-row" data-deck="1"><span class="wv-id">B</span><canvas id="wv1"></canvas></div>
+        <div class="wv-zoom"><button type="button" class="mini" data-zoom="1" title="파형 넓게 보기">－</button><button type="button" class="mini" data-zoom="-1" title="파형 자세히 보기">＋</button></div>
+      </div>
+
+      <div class="dj-table" id="djTable"></div>
+
+      <div class="dj-lower">
+        <div class="dj-browser">
+          <div class="br-head">
+            <div class="seg" id="brTabs"><button type="button" data-br="queue" class="on">대기열</button><button type="button" data-br="search">검색</button></div>
+            <form id="brForm" class="br-search" autocomplete="off"><input id="brQ" maxlength="300" placeholder="곡 검색 / 유튜브·스포티파이 링크 → A·B 데크에 올리기"><button class="btn small accent">검색</button></form>
+          </div>
+          <ul class="br-list" id="brList"></ul>
         </div>
-        <button type="button" class="btn midi-map" id="djMidiBtn" title="MIDI 컨트롤러의 노브·버튼을 DJ 기능에 연결">🎹 MIDI 매핑<small id="djMidiState">연결 안 됨</small></button>
-      </div>
-
-      <div class="dj-col dj-mix">
-      <div class="dj-block">
-        <h3>필터 <small>왼쪽 = 먹먹하게(LPF) · 오른쪽 = 가볍게(HPF) · 더블클릭 = 가운데</small></h3>
-        <div class="filter-row"><span>LPF</span><input type="range" id="djFilter" min="-1" max="1" step="0.01" value="0" aria-label="DJ 필터"><span>HPF</span></div>
-      </div>
-
-      <div class="dj-block">
-        <h3>아이솔레이터 <small>저·중·고음 따로 조절 · KILL = 완전히 빼기</small></h3>
-        <div class="iso" id="djIso"></div>
-        <button type="button" class="btn small ghost dj-reset" id="djReset" title="필터 가운데, 아이솔레이터 100%, KILL 해제">↺ 필터·아이솔레이터 초기화</button>
-      </div>
-      </div>
-
-      <div class="dj-col dj-perf">
-
-      <div class="dj-block">
-        <h3>루프 <small id="loopHint">박자 단위로 반복 · 다시 누르면 해제</small></h3>
-        <div class="loop-bar">
-        <div class="seg" id="loopMode">
-          <button type="button" data-lmode="loop" class="on" title="누르면 반복 시작, 다시 누르면 해제 (곡은 멈춰 있음)">루프</button>
-          <button type="button" data-lmode="roll" title="누르고 있는 동안만 반복, 떼면 원래 흐름으로 (곡은 뒤에서 계속 흘러감)">롤</button>
-        </div>
-        <span class="loop-size">
-          <button type="button" class="btn small" data-loopsz="0.5" title="루프 길이 반으로 ( [ )">½</button>
-          <button type="button" class="btn small" data-loopsz="2" title="루프 길이 두 배로 ( ] )">×2</button>
-          <button type="button" class="btn small ghost" id="loopOff" title="루프 끄기">끄기</button>
-        </span>
-        </div>
-        <div class="loop-btns" id="loopBtns"></div>
-      </div>
-
-      <div class="dj-block">
-        <h3>비트 점프 <small>BPM 기준으로 앞뒤로 건너뛰기 · ← → = 4박 (Shift = 16박)</small></h3>
-        <div class="jump-btns" id="djJump">
-          <button type="button" class="btn" data-jump="-16">◀ 16</button><button type="button" class="btn" data-jump="-4">◀ 4</button><button type="button" class="btn" data-jump="-1">◀ 1</button>
-          <button type="button" class="btn" data-jump="1">1 ▶</button><button type="button" class="btn" data-jump="4">4 ▶</button><button type="button" class="btn" data-jump="16">16 ▶</button>
+        <div class="dj-tools">
+          <div class="dj-block">
+            <h3>전환 <small>방송 중인 데크 → 대기열 다음 곡</small></h3>
+            <div class="trans-btns" id="djTrans"></div>
+          </div>
+          <div class="dj-block">
+            <h3>녹음 <small>디스코드로 나가는 소리 그대로 MP3</small></h3>
+            <div class="rec-row">
+              <button type="button" class="btn rec" id="recBtn">⏺ 녹음</button>
+              <span id="recTime" class="rec-time"></span>
+            </div>
+            <ul class="rec-list" id="recList"></ul>
+          </div>
+          <button type="button" class="btn midi-map" id="djMidiBtn" title="MIDI 컨트롤러의 노브·버튼을 DJ 기능에 연결">🎹 MIDI 매핑<small id="djMidiState">연결 안 됨</small></button>
+          <label class="dj-toggle"><input type="checkbox" id="sbToggle"><span>유튜브 영상 속 <b>노래가 아닌 구간</b>(뮤비 앞뒤 멘트·영상 속 광고·구독 부탁) 자동 건너뛰기</span></label>
         </div>
       </div>
-
-      <div class="dj-block">
-        <h3>핫큐 <small>빈 칸 = 지금 위치 저장 · 누르면 그 위치로 · 오른쪽 클릭(길게) = 지우기</small></h3>
-        <div class="cues" id="djCues"></div>
-      </div>
-
-      </div>
-
-      <div class="dj-col dj-out">
-      <div class="dj-block">
-        <h3>전환 → 다음 곡</h3>
-        <div class="trans-btns" id="djTrans"></div>
-      </div>
-
-      <div class="dj-block">
-        <h3>녹음 <small>디스코드로 나가는 소리 그대로 MP3로 저장</small></h3>
-        <div class="rec-row">
-          <button type="button" class="btn rec" id="recBtn">⏺ 녹음</button>
-          <span id="recTime" class="rec-time"></span>
-        </div>
-        <ul class="rec-list" id="recList"></ul>
-      </div>
-      </div>
-
-      <label class="dj-toggle"><input type="checkbox" id="sbToggle"><span>유튜브 영상 속 <b>노래가 아닌 구간</b>(뮤비 앞뒤 멘트·영상 속 광고·구독 부탁) 자동 건너뛰기</span></label>
     </div>
     <p class="hint" id="padHint">키보드 <kbd>1</kbd>~<kbd>0</kbd> <kbd>Q</kbd>~<kbd>P</kbd> <kbd>A</kbd>~<kbd>L</kbd> 로도 패드를 칠 수 있어요 · <kbd>Space</kbd> 재생/정지</p>
   </section>
