@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import socket
 import sys
 import threading
@@ -22,6 +23,19 @@ from djbot.web import BotRunner, LogBuffer, WebServer  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("discord.voice_state").setLevel(logging.WARNING)
+if os.getenv("VOICE_DEBUG", "").strip() in ("1", "true", "yes"):
+    # 음성 암호화(DAVE) 핸드셰이크 추적용. 비밀 키가 담긴 op 4 와 메인 게이트웨이 로그는 거른다.
+    class _VoiceOnly(logging.Filter):
+        def filter(self, r: logging.LogRecord) -> bool:
+            msg = r.getMessage()
+            if "'op': 4," in msg or "secret_key" in msg:
+                return False
+            return r.name != "discord.gateway" or any(
+                k in msg for k in ("Voice", "voice", "DAVE", "MLS", "transition", "epoch"))
+    for _n in ("discord.gateway", "discord.voice_state", "discord.voice_client"):
+        _lg = logging.getLogger(_n)
+        _lg.setLevel(logging.DEBUG)
+        _lg.addFilter(_VoiceOnly())
 log = logging.getLogger("djbot")
 
 
