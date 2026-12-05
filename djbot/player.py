@@ -128,6 +128,9 @@ class GuildPlayer:
         self._src_cache: dict[str, bytes] = {}   # 비트 패턴 소리 (출처 → PCM)
         self._follow_task: asyncio.Task | None = None
         self._follow_ana: tuple = (None, 0.0)   # 박자 따라가기가 마지막으로 분석을 부탁한 곡
+        # 자동재생이 골라 둔 다음 곡. 대기열에는 넣지 않고, 대기열이 비어서 지금 곡이 끝날 때만 이어서 나온다
+        # (미리 골라 열어 두기만 해서 곡 사이 공백은 없음 · 사람이 곡을 넣으면 버림)
+        self._auto_pick: Track | None = None
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
@@ -204,6 +207,7 @@ class GuildPlayer:
     async def disconnect(self, reason: str | None = None) -> None:
         self._start_gen += 1
         self.queue.clear()
+        self._auto_pick = None
         self.current = None
         self.stop_recording()
         self.mixer.close_all()
@@ -262,6 +266,8 @@ class GuildPlayer:
                     self.queue.append(cur)
             if track in self.queue:
                 self.queue.remove(track)
+            if track is self._auto_pick:
+                self._auto_pick = None
         self.current = track
         self._next_gen += 1
         asyncio.create_task(self.refresh_panel(force=True, announce=True))
@@ -331,6 +337,8 @@ class GuildPlayer:
             return self.queue[0]
         if self.repeat == "queue" and self.current:
             return self.current
+        if self._auto_pick is not None and self.autoplay:
+            return self._auto_pick
         return None
 
     def _take_next(self, skip: bool = False) -> Track | None:
@@ -342,7 +350,10 @@ class GuildPlayer:
             if self.repeat == "queue":
                 self.queue.append(cur)
         self.current = None
-        return self.queue.pop(0) if self.queue else None
+        if self.queue:
+            return self.queue.pop(0)
+        t, self._auto_pick = self._auto_pick, None
+        return t if t is not None and self.autoplay and self.repeat != "queue" else None
 
     async def _fill_autoplay(self) -> None:
         seed = self.current or (self.history[-1] if self.history else None)
@@ -354,12 +365,13 @@ class GuildPlayer:
             except Exception:
                 return
         exclude = {t.video_id for t in [*self.history, *self.queue, seed] if t and t.video_id}
-        rel = (await self.resolver.related(seed, exclude, n=3))[:1]   # 한 곡씩만 (사람이 넣은 곡이 뒤로 밀리지 않게)
+        rel = (await self.resolver.related(seed, exclude, n=3))[:1]
         for t in rel:
             t.requester_id = None
             t.auto = True
-        if rel and not any(q.auto for q in self.queue):
-            self.queue.extend(rel)
+        # 대기열에 넣지 않고 골라만 둠 → 대기열이 비어 있을 때 지금 곡이 끝나면 그 곡이 이어서 나옴
+        if rel and not self.queue and self._auto_pick is None and self.autoplay:
+            self._auto_pick = rel[0]
 
     def _invalidate_next(self) -> None:
         self._next_gen += 1
@@ -546,6 +558,8 @@ class GuildPlayer:
     async def enqueue(self, tracks: list[Track], *, front: bool = False) -> int:
         """대기열에 추가하고, 아무것도 안 나오고 있으면 바로 재생. 대기열 위치(1-based) 반환."""
         before = self._peek_next() if self.current is not None else None
+        if any(not t.auto for t in tracks):
+            self._auto_pick = None   # 사람이 곡을 넣으면 자동재생이 골라 둔 곡은 버림 (대기열이 끝나면 새로 고름)
         if any(not t.auto for t in tracks) and any(q.auto for q in self.queue):
             self.queue = [q for q in self.queue if not q.auto]   # 자동재생이 골라 둔 곡은 빼고 (다음에 새로 고름)
         if front:
@@ -595,6 +609,7 @@ class GuildPlayer:
     async def stop(self) -> None:
         self._start_gen += 1
         self.queue.clear()
+        self._auto_pick = None
         self._invalidate_next()
         if self.vc and self.vc.is_paused():
             self.vc.resume()
@@ -690,6 +705,7 @@ class GuildPlayer:
 
     def set_autoplay(self, on: bool) -> None:
         self.autoplay = on
+        self._auto_pick = None
         self.store.set_setting(self.guild.id, "autoplay", on)
         self._invalidate_next()
 
@@ -720,6 +736,7 @@ class GuildPlayer:
     def clear_queue(self) -> int:
         n = len(self.queue)
         self.queue.clear()
+        self._auto_pick = None
         self._invalidate_next()
         return n
 
