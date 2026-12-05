@@ -86,6 +86,19 @@ _FX_LIST = [
 FX: dict[str, FxDef] = {f.key: f for f in _FX_LIST}
 
 EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+
+# ---- 저음 강화 3웨이 (스피커처럼 저음 / 보컬 / 고음으로 나눠서 저음만 따로 키우고 따로 누름)
+# 저음을 전체 소리에 올리면 마지막 리미터가 저음이 칠 때마다 보컬까지 같이 눌러서 보컬이 찢어짐.
+# → 저음 대역 안에서만 키우고 저음 전용 리미터로 누른 뒤 다시 합침. 보컬 대역(약 180Hz~5.6kHz)은 손대지 않음.
+XO_LOW = 180      # 저음 | 보컬 경계 (EQ 125칸과 250칸 사이)
+XO_HIGH = 5600    # 보컬 | 고음 경계 (EQ 4k칸과 8k칸 사이)
+LOW_CEIL = 0.7    # 저음 대역 최대 크기 (전체 0dB 기준 약 -3dB)
+LOW_FX = ("bassboost", "subbass")   # 저음 대역 안에서만 거는 이펙트
+# 저음을 올린 만큼 보컬 · 고음 대역을 살짝 내려 자리를 비움 (최대 -3dB). 마지막 리미터가 거의 안 걸려서 보컬이 안 흔들림.
+# 파이에서 3곡 실측: 가장 센 저음 설정에서 보컬 대역이 이펙트 없을 때 수준으로 깨끗하고, 저음은 예전만큼 도드라짐.
+MIDHIGH_PER_DB = 0.35
+MIDHIGH_MAX_DB = 3.0
+MIDHIGH_DB: float | None = None   # 시험용으로 고정할 때만 (None = 저음을 올린 양에 따라)
 EQ_LABELS = ["31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"]
 
 EQ_PRESETS: dict[str, list[float]] = {
@@ -250,24 +263,64 @@ class EffectState:
             parts.append(_rate(r))
             parts += _atempo_chain(1 / r)
         parts += _atempo_chain(self.speed)
-        # 2) 톤 / EQ
-        if self.bass:
+        # 2) 저음 강화가 있으면 3웨이: 저음 대역 안에서만 키우고 누름 (보컬 대역은 그대로)
+        low = self._low_chain()
+        three_way = low is not None
+        if three_way:
+            trim = MIDHIGH_DB if MIDHIGH_DB is not None else -min(MIDHIGH_MAX_DB, MIDHIGH_PER_DB * self._low_boost_db())
+            trim = round(trim, 1)
+            graph = (f"acrossover=split={XO_LOW} {XO_HIGH}:order=4th[xl][xm][xh];"
+                     f"[xl]{','.join(low)}[xl2];" +
+                     (f"[xm]volume={trim:g}dB[xm2];[xh]volume={trim:g}dB[xh2];[xl2][xm2][xh2]"
+                      if trim else "[xl2][xm][xh]") + "amix=inputs=3:normalize=0")
+            parts.append(graph)
+        # 3) 톤 / EQ (3웨이면 저음 쪽은 위에서 이미 함)
+        if self.bass and not three_way:
             parts.append(f"bass=g={self.bass:g}:f=100:w=0.6")
         if self.treble:
             parts.append(f"treble=g={self.treble:g}:f=3500:w=0.6")
-        for f, g in zip(EQ_BANDS, self.eq):
-            if g:
+        for i, (f, g) in enumerate(zip(EQ_BANDS, self.eq)):
+            if g and not (three_way and i < 3):
                 parts.append(f"equalizer=f={f}:t=o:w=1:g={g:g}")
-        # 3) 이펙트
+        # 4) 이펙트
         for k in self.active:
-            if FX[k].tempo == 1.0 and self.amt(k) > 1e-3:
+            if FX[k].tempo == 1.0 and self.amt(k) > 1e-3 and not (three_way and k in LOW_FX):
                 parts.append(FX[k].make(self.amt(k)))
-        # 4) 사용자 정의
+        # 5) 사용자 정의
         if self.custom:
             parts.append(self.custom)
-        # 5) 클리핑 방지 리미터
+        # 6) 클리핑 방지 리미터
         parts.append("alimiter=limit=0.97:level=0")
         return ",".join(parts)
+
+    def _low_boost_db(self) -> float:
+        """저음을 대략 몇 dB 올렸는지 (보컬 · 고음을 얼마나 비켜 줄지 정하는 데만 씀)."""
+        db = max(0.0, self.bass) + max([0.0] + [g for g in self.eq[:3] if g > 0])
+        if "bassboost" in self.active:
+            db += 9 * self.amt("bassboost")
+        if "subbass" in self.active:
+            db += 4 * self.amt("subbass")
+        return db
+
+    def _low_chain(self) -> list[str] | None:
+        """저음을 올리는 설정(베이스 부스트 · 서브 우퍼 · 베이스 노브 · EQ 31/62/125 올림)이 있으면
+        저음 대역 안에서 걸 필터 목록. 없으면 None (예전과 같은 체인)."""
+        boost = (self.bass > 0 or any(g > 0 for g in self.eq[:3])
+                 or any(k in self.active and self.amt(k) > 1e-3 for k in LOW_FX))
+        if not boost:
+            return None
+        low: list[str] = []
+        if self.bass:
+            low.append(f"bass=g={self.bass:g}:f=100:w=0.6")
+        for f, g in zip(EQ_BANDS[:3], self.eq[:3]):
+            if g:
+                low.append(f"equalizer=f={f}:t=o:w=1:g={g:g}")
+        for k in self.active:
+            if k in LOW_FX and self.amt(k) > 1e-3:
+                low.append(FX[k].make(self.amt(k)))
+        # 저음 전용 리미터: 저음끼리만 눌림 (보컬은 안 흔들림). 저음 파형이 안 찌그러지게 느긋하게
+        low.append(f"alimiter=limit={LOW_CEIL}:attack=10:release=150:level=0:latency=1")   # latency=1: 미리보기 지연을 없애 세 대역이 시간이 딱 맞게
+        return low
 
     def describe(self) -> str:
         bits = [f"{FX[k].emoji} {FX[k].label}" + (f" {round(self.amt(k) * 100)}%" if k in self.amount else "") for k in self.active]
