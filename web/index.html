@@ -146,6 +146,17 @@
         <span class="bb-label" id="bbLabel"></span>
       </div>
       <div class="bb-steps" id="bbSteps"></div>
+      <div class="seq" id="seq">
+        <div class="seq-head">
+          <button type="button" class="chip on" id="seqFold" title="비트 찍기 칸 접기 / 펴기">✏️ 비트 찍기</button>
+          <small class="seq-hint">칸을 누르면 바로 봇이 반복해서 틀어요 (끌면 여러 칸) · 친 타이밍이 아니라 칸 위치 그대로라 박자가 안 밀려요</small>
+          <span class="seg" id="seqPage" title="몇 번째 마디를 보고 있는지"></span>
+          <button type="button" class="chip" id="seqCopy" title="지금 보고 있는 마디를 다른 마디에 모두 복사">⧉ 모든 마디에 복사</button>
+          <select id="seqAdd" class="bb-sel" title="지금 고른 키트의 패드를 줄로 추가"><option value="">＋ 줄 추가…</option></select>
+          <button type="button" class="chip" id="seqWipe" title="찍은 칸 모두 지우기 (줄은 그대로)">🧹 비우기</button>
+        </div>
+        <div class="seq-grid" id="seqGrid"></div>
+      </div>
     </div>
     <div id="keysPanel" class="keys-panel" hidden>
       <div class="kp-insts" id="kpInsts"></div>

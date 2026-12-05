@@ -477,6 +477,78 @@ def _beat_comb(flux: np.ndarray, bpm: float) -> tuple[float, float]:
     return float(sc[i]) / K, float(ph[i])
 
 
+TEMPO_WIN, TEMPO_HOP = 16.0, 4.0   # 곡 중간 BPM 변화 찾기: 16초 창을 4초씩 밀며
+
+
+def _tempo_map(flux: np.ndarray, lowf: np.ndarray, G: float, off: float, to_time) -> list | None:
+    """곡 안에서 BPM이 바뀌는 구간 찾기 → [[시작 초, BPM, 그 구간의 박 위치(초)], ...]. 한 템포면 None.
+    창마다 BPM을 따로 재고(전체 BPM의 절반/두 배 착각은 전체 쪽으로 맞춤), 16초 넘게 이어지는 변화만 구간으로."""
+    W, H = int(TEMPO_WIN * ONSET_FPS), int(TEMPO_HOP * ONSET_FPS)
+    if len(flux) < W + 3 * H:
+        return None
+    est: list[float] = []
+    for a in range(0, len(flux) - W + 1, H):
+        z = flux[a:a + W] - flux[a:a + W].mean()
+        b = None
+        if np.any(z):
+            F = np.fft.rfft(z, n=2 * W)
+            ac = np.fft.irfft(F * np.conj(F))[: int(2.5 * ONSET_FPS)]
+            b, conf = bpm_from_acf(ac / (ac[0] + 1e-9))
+            if b and conf < 1.5:
+                b = None                     # 박자가 흐린 구간(브레이크 등)은 앞 구간 따라감
+        if b and any(abs(b * k - G) / G < 0.03 for k in (0.5, 1.0, 2.0)):
+            b = G                            # 전체 BPM의 절반/두 배로 잘못 잰 것도 같은 템포
+        est.append(b if b else (est[-1] if est else G))
+    # 3개씩 가운데값 → 튀는 창 하나는 무시
+    sm = [float(np.median(est[max(0, i - 1): i + 2])) for i in range(len(est))]
+    segs: list[list] = []                    # [첫 창, 끝 창, BPM들]
+    for i, b in enumerate(sm):
+        if segs and abs(b - np.median(segs[-1][2])) / b < 0.015:
+            segs[-1][1] = i
+            segs[-1][2].append(b)
+        else:
+            segs.append([i, i, [b]])
+    merged: list[list] = []
+    for s in segs:                           # 너무 짧은 구간(창 4개 미만 ≈ 16초)은 앞 구간에 붙임
+        if merged and (s[1] - s[0] + 1 < 4 or abs(np.median(s[2]) - np.median(merged[-1][2])) / G < 0.015):
+            merged[-1][1] = s[1]
+            if s[1] - s[0] + 1 >= 4:
+                merged[-1][2] += s[2]
+        else:
+            merged.append(s)
+    if len(merged) < 2 and (not merged or abs(np.median(merged[0][2]) - G) / G < 0.03):
+        return None
+    out: list[list] = []
+    for k, (i0, i1, bs) in enumerate(merged):
+        b = float(np.median(bs))
+        a = 0 if k == 0 else i0 * H + W // 2  # 바뀐 걸 알아챈 창의 가운데부터
+        e = len(flux) if k == len(merged) - 1 else merged[k + 1][0] * H + W // 2
+        seg, segl = flux[a:e], lowf[a:e]
+        anchor = None
+        if abs(b - G) / G >= 0.03:
+            # 그 구간 안에서 BPM 다듬기 → 전체 BPM보다 박자에 '확실히' 더 잘 맞을 때만 바뀐 걸로 (느린 발라드 등 오탐 방지)
+            cands = np.arange(b * 0.98, b * 1.02, 0.05)
+            sb, b = max((_beat_comb(seg, c)[0], float(c)) for c in cands)
+            sg = _beat_comb(seg, G)[0]
+            mean = float(seg.mean()) + 1e-9
+            if sb > sg * 1.25 and sb / mean > 1.8:
+                if abs(b - round(b)) <= 0.1:
+                    b = float(round(b))
+                _, ph = _beat_comb(segl if segl.sum() > 0 else seg, b)
+                anchor = to_time(a + ph)
+            else:
+                b = G
+        if anchor is None:
+            b, anchor = G, off
+        t = 0.0 if k == 0 else to_time(a)
+        if out and abs(out[-1][1] - b) < 0.01:
+            continue                         # 앞 구간과 같은 템포면 이어 붙임
+        out.append([round(float(t), 2), round(float(b), 2), round(float(anchor), 4)])
+    if all(abs(o[1] - G) / G < 0.03 for o in out):
+        return None
+    return out
+
+
 def full_analysis(m: np.ndarray) -> dict | None:
     """12kHz 모노 float 신호(곡 전체) → BPM, 첫 박 위치, 키, 3밴드 파형."""
     sr = _SR2
@@ -556,6 +628,12 @@ def full_analysis(m: np.ndarray) -> dict | None:
             res["bpm"] = round(best, 2)
             res["offset"] = round(off % period, 4)
             res["conf"] = round(conf, 2)
+            try:   # 곡 중간에 BPM이 바뀌는 곡 (비트 루프가 따라감)
+                tm = _tempo_map(flux, lowf, best, res["offset"], lambda j: ((j + 1) * hop2 + n2 / 2) / sr + 0.007)
+                if tm:
+                    res["tempo"] = tm
+            except Exception:
+                pass
     # ---- 키
     acc = np.zeros(4096 // 2 + 1, np.float32)
     cnt = 0

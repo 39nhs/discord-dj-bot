@@ -127,6 +127,7 @@ class GuildPlayer:
         self.keys = Keyboard()   # 가상악기 (웹 건반 / MIDI 키보드)
         self._src_cache: dict[str, bytes] = {}   # 비트 패턴 소리 (출처 → PCM)
         self._follow_task: asyncio.Task | None = None
+        self._follow_ana: tuple = (None, 0.0)   # 박자 따라가기가 마지막으로 분석을 부탁한 곡
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
@@ -265,21 +266,33 @@ class GuildPlayer:
         self._next_gen += 1
         asyncio.create_task(self.refresh_panel(force=True, announce=True))
 
-    async def _on_ended(self, track: Track | None, failed: bool, err: str) -> None:
+    async def _on_ended(self, track: Track | None, failed: bool, err: str, pos: float = 0.0) -> None:
         if track is None or track is not self.current:
             return
         if not failed and self.mixer.side_playing() and self.side_track is not None:
             self._promote_side()   # 반대쪽 데크가 돌고 있으면 그 곡이 이어받음
             return
-        if failed:
+        end = track.trim_end or track.duration
+        # 곡 중간에 유튜브 연결이 끊긴 경우 (오류와 함께 곡 끝보다 한참 앞에서 끝남)
+        cut = not failed and bool(err) and not track.is_live and bool(end) and pos < end - 15
+        if failed or cut:
+            if await self._recover(track, err, pos):
+                return
+            if track is not self.current:
+                return
             track.stream_url = None
             await self.notify(f"⚠️ **{track.display}** 재생 실패: {err[:200]}")
-        await self.play_next(skip=failed)
+        await self.play_next(skip=failed or cut)
 
-    async def _on_pending_failed(self, track: Track | None, err: str) -> None:
+    async def _on_pending_failed(self, track: Track | None, err: str, pos: float = 0.0) -> None:
         if track is not None:
             track.stream_url = None
+            track.resolved_at = 0.0
         if track is None or track is not self.current:
+            return
+        if await self._recover(track, err, pos):
+            return
+        if track is not self.current:
             return
         m = self.mixer.current
         if m is not None and m.track is track:
@@ -287,6 +300,28 @@ class GuildPlayer:
         else:
             await self.notify(f"⚠️ **{track.display}** 재생 실패: {err[:200]}")
             await self.play_next(skip=True)
+
+    async def _recover(self, track: Track, err: str, pos: float) -> bool:
+        """유튜브가 스트림 주소를 거부(403)하거나 연결이 끊기면, 주소를 새로(처음엔 다른 방식으로) 받아
+        그 자리부터 다시 튼다. 곡마다 두 번까지 → 그래도 안 되면 다음 곡."""
+        if track.fails >= 2 or track is not self.current:
+            return False
+        track.fails += 1
+        track.stream_url = None
+        track.resolved_at = 0.0
+        pos = 0.0 if track.is_live else max(0.0, pos)
+        log.info("스트림 거부/끊김 → 주소 새로 받아 %.0f초부터 다시 (%d번째): %s · %s",
+                 pos, track.fails, track.title[:40], err[:120])
+        try:
+            await self.resolver.ensure_stream(track, alt=track.fails == 1)
+        except Exception as e:
+            log.info("주소 다시 받기 실패: %s", e)
+            return False
+        if track is not self.current:
+            return True   # 그 사이 다른 곡으로 넘어감
+        if not await self._start(track, seek=pos) and self.current is None:
+            await self.play_next(skip=True)   # _start 가 이미 알림을 보냄
+        return True
 
     # ------------------------------------------------------------------ 대기열 로직
     def _peek_next(self, skip: bool = False) -> Track | None:
@@ -377,6 +412,8 @@ class GuildPlayer:
         c = m.current
         if c is None or c.track is not cur or c.frames_read < 100:
             return   # 곡이 막 시작했으면 2초 뒤에
+        if c.frames_read > 1500:
+            cur.fails = 0   # 30초 넘게 잘 나오면 다시 시도 횟수 초기화
         if self._peek_next() is None and self.autoplay and self.repeat != "queue":
             await self._fill_autoplay()
             if cur is not self.current:
@@ -1095,13 +1132,26 @@ class GuildPlayer:
         if t.is_live or (t.duration and t.duration > 20 * 60) or k in mgr.ana_busy:
             return None
         mgr.ana_busy.add(k)
+        res = None
         try:
-            await self.resolver.ensure_stream(t)
-            async with mgr.ana_sem:
-                res = await self.loop.run_in_executor(None, _decode_analyze, self.cfg.ffmpeg, t.stream_url, t.headers)
-        except Exception as e:
-            log.info("곡 분석 실패 (%s): %s", t.title[:40], e)
-            res = None
+            for attempt in range(2):
+                try:
+                    await self.resolver.ensure_stream(t, alt=attempt > 0)
+                    async with mgr.ana_sem:
+                        res = await self.loop.run_in_executor(None, _decode_analyze, self.cfg.ffmpeg,
+                                                              t.stream_url, t.headers)
+                    break
+                except Exception as e:
+                    msg = str(e)
+                    if attempt == 0 and ("403" in msg or "Forbidden" in msg):
+                        # 이 주소는 유튜브가 거부함 → 재생에도 못 쓰니 버리고 다른 방식으로 새 주소
+                        log.info("곡 분석: 스트림 주소 거부(403) → 새 주소로 다시: %s", t.title[:40])
+                        t.stream_url = None
+                        t.resolved_at = 0.0
+                        continue
+                    log.info("곡 분석 실패 (%s): %s", t.title[:40], msg[-160:])
+                    res = None
+                    break
         finally:
             mgr.ana_busy.discard(k)
         if res:
@@ -1396,22 +1446,29 @@ class GuildPlayer:
         return self.beat.state()
 
     # ---- 비트: 노래 박자 따라가기 · 자동 비트 · 프리셋 ----
-    def song_grid(self) -> tuple[float, float] | None:
-        """지금 곡의 (원곡 BPM, 첫 박 위치 초). 분석 전이면 None."""
+    def song_grid(self, pos: float | None = None) -> tuple[float, float] | None:
+        """지금 곡의 (원곡 BPM, 박 위치 초). 분석 전이면 None.
+        pos 를 주면 곡 중간에 BPM이 바뀌는 곡은 그 위치 구간의 BPM · 박 위치."""
         t = self.current
         if t is None or t.is_live:
             return None
         fa = self.manager.ana_cache.get(track_key(t))
         if not fa or not fa.get("bpm") or fa.get("offset") is None:
             return None
+        if pos is not None and fa.get("tempo"):
+            seg = None
+            for s in fa["tempo"]:
+                if s[0] > pos:
+                    break
+                seg = s
+            if seg:
+                return float(seg[1]), float(seg[2])
         return float(fa["bpm"]), float(fa["offset"])
 
     def beat_sync(self, force: bool = False) -> bool:
         """비트 루프를 노래의 박자 위치에 맞춤 (믹서와 같은 잠금 안에서 → 프레임 단위로 정확)."""
-        g = self.song_grid()
-        if g is None:
+        if self.song_grid() is None:
             return False
-        base, off = g
         m = self.mixer
         with m.lock:
             c = m.current
@@ -1419,6 +1476,10 @@ class GuildPlayer:
                 return False
             if m.looper.active and not m.looper.slip:
                 return False
+            g = self.song_grid(c.position)   # 곡 중간에 BPM이 바뀌면 그 구간 BPM으로 (조금 늦게 따라감)
+            if g is None:
+                return False
+            base, off = g
             speed = c.tempo * m.chs[m.main].rate
             nb = self.beat.bars * 4
             beats = (c.position - off) * base / 60.0
@@ -1437,6 +1498,10 @@ class GuildPlayer:
         while self.beat.follow:
             await asyncio.sleep(0.25)
             if self.beat.playing:
+                t = self.current
+                if t is not None and not t.is_live and self.song_grid() is None                         and track_key(t) not in self.manager.ana_busy                         and (self._follow_ana[0] != track_key(t) or time.time() - self._follow_ana[1] > 60):
+                    self._follow_ana = (track_key(t), time.time())
+                    asyncio.create_task(self.full_analyze(t))   # 새 곡 BPM을 아직 모르면 분석부터 (곡마다 1분에 한 번)
                 try:
                     self.beat_sync()
                 except Exception:
@@ -1495,6 +1560,28 @@ class GuildPlayer:
             hits.append((f, await self.render_src(src), src))
         self.beat.load(bpm, bars, hits, label or str(data.get("label", ""))[:40])
         if self.beat.follow:
+            self.beat_sync(force=True)
+        self.mixer.keep_awake(90)
+        self._ensure_playing()
+        return len(hits)
+
+    async def beat_grid(self, data: dict) -> int:
+        """웹의 '비트 찍기' 칸에서 보낸 패턴으로 바꿔 끼움. 돌고 있던 루프는 멈추지 않고 그 자리에서 이어짐."""
+        b = self.beat
+        hits_in = list(data.get("hits") or [])[:512]
+        bars = int(data.get("bars", b.bars))
+        if not hits_in:
+            b.clear()
+            return 0
+        was = b.playing
+        hits = []
+        for h in hits_in:
+            src = self._valid_src(h)
+            hits.append((float(h.get("f", 0.0)) % 1.0, await self.render_src(src), src))
+        b.load(b.bpm, bars, hits, "직접 찍은 비트")
+        if not was and not b.follow and self.song_grid():
+            self.set_beat_follow(True)      # 노래가 나오고 있으면 처음부터 노래 박자에 맞춰
+        elif b.follow:
             self.beat_sync(force=True)
         self.mixer.keep_awake(90)
         self._ensure_playing()

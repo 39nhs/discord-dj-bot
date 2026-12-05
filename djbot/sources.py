@@ -38,6 +38,7 @@ class Track:
     auto: bool = False              # 자동재생이 골라 넣은 곡 (사람이 곡을 넣으면 그 앞에 끼어듦)
     trim_start: float = 0.0         # 곡 앞쪽 무음 (분석 후 채움) → 다음 곡으로 넘어갈 때 건너뜀
     trim_end: float | None = None   # 곡 뒤쪽 무음이 시작되는 위치 → 여기서 바로 다음 곡
+    fails: int = 0                  # 스트림이 거부/끊겨서 주소를 새로 받은 횟수
 
     def copy(self) -> "Track":
         return replace(self)
@@ -148,9 +149,10 @@ class Resolver:
         info = await self._run(self._extract, f"ytsearch{n}:{query}", self._flat_opts)
         return [t for t in (self._from_info(e, None) for e in (info or {}).get("entries") or [] if e) if t]
 
-    async def ensure_stream(self, track: Track) -> None:
-        """재생 직전에 실제 오디오 스트림 URL을 얻는다."""
-        if track.stream_url and time.time() - track.resolved_at < STREAM_TTL:
+    async def ensure_stream(self, track: Track, alt: bool = False) -> None:
+        """재생 직전에 실제 오디오 스트림 URL을 얻는다.
+        alt: 유튜브가 방금 받은 주소를 거부(403)했을 때 → 다른 방식(예비 클라이언트)으로 새 주소."""
+        if not alt and track.stream_url and time.time() - track.resolved_at < STREAM_TTL:
             return
         if track.video_id:
             target = f"https://www.youtube.com/watch?v={track.video_id}"
@@ -158,7 +160,14 @@ class Resolver:
             target = f"ytsearch1:{track.query or track.title}"
         else:
             target = track.url
-        info = await self._extract_stream(target)
+        info = None
+        if alt and ("youtube.com" in target or target.startswith("ytsearch")):
+            try:
+                info = await self._run(self._extract, target, self._fallback_opts)
+            except Exception as e:
+                log.info("예비 방식 주소 얻기 실패 → 기본 방식으로: %s", _clean_err(e)[:120])
+        if not info:
+            info = await self._extract_stream(target)
         if info and "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:

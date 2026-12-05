@@ -58,6 +58,7 @@ class BeatLooper:
         self._voices: list[list] = []   # [pcm, 읽은 위치]
         self.follow = False      # 노래 박자(비트 그리드)에 루프를 맞춰 따라가기
         self.label = ""          # 지금 패턴 이름 (자동 비트 · 불러온 프리셋)
+        self.rev = 0             # 패턴이 바뀔 때마다 +1 → 웹의 비트 찍기 화면이 새 패턴을 받아 감
 
     # ---- 길이 ----
     @property
@@ -85,6 +86,7 @@ class BeatLooper:
                         k = self.bars // bars
                         self.hits = [Hit(h.frac * k, h.pcm, h.take, src=h.src) for h in self.hits if h.frac * k < 1.0]
                     frac = (frac * self.bars / bars) % 1.0
+                    self.rev += 1
                 self.bars = bars
             self.pos = int(frac * self.length) % self.length
 
@@ -119,6 +121,7 @@ class BeatLooper:
             last = max(h.take for h in self.hits)
             before = len(self.hits)
             self.hits = [h for h in self.hits if h.take != last]
+            self.rev += 1
             return before - len(self.hits)
 
     def load(self, bpm: float, bars: int, hits: list[tuple[float, np.ndarray, dict]], label: str = "") -> None:
@@ -130,6 +133,7 @@ class BeatLooper:
             self.hits = [Hit(f % 1.0, pcm, self.take, src=src) for f, pcm, src in hits[:MAX_EVENTS]]
             self.recording = False
             self.label = label
+            self.rev += 1
             if not self.playing:
                 self.playing = True
                 self.pos = 0
@@ -159,6 +163,7 @@ class BeatLooper:
 
     def clear(self) -> None:
         with self.lock:
+            self.rev += 1
             self.label = ""
             self.hits.clear()
             self._voices.clear()
@@ -181,6 +186,7 @@ class BeatLooper:
             if int(frac * L) >= self.pos:      # 이번 바퀴에서 아직 안 지나간 자리 → 이번엔 건너뜀
                 h.skip_pass = self.passes
             self.hits.append(h)
+            self.rev += 1
             return True
 
     def state(self) -> dict:
@@ -188,7 +194,7 @@ class BeatLooper:
             return {"rec": self.recording, "play": self.playing, "bpm": round(self.bpm, 1), "bars": self.bars,
                     "quant": self.quant, "comp": round(self.comp * 1000), "metro": self.metro,
                     "n": len(self.hits), "pos": self.pos / self.length, "len": self.length / SR,
-                    "follow": self.follow, "label": self.label,
+                    "follow": self.follow, "label": self.label, "rev": self.rev,
                     "steps": [round(h.frac * self.bars * 16) % (self.bars * 16) for h in self.hits]}
 
     # ---- 오디오 스레드 ----

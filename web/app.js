@@ -48,6 +48,8 @@
       else if (m.t === "state") onState(m);
       else if (m.t === "toast") toast(m.msg, m.level);
       else if (m.t === "beat_pattern") onBeatPattern(m);
+      else if (m.t === "beat_grid") seqFromServer(m);
+      else if (m.t === "beat_rev") seqAck(m);
       else if (m.t === "search") { if (!onSearch(m)) showResults(m.results); }
       else if (m.t === "wave") onWave(m);
       else if (m.t === "logs") addLogs(m.lines);
@@ -442,6 +444,7 @@
     }
     const hits = new Set(b.steps);
     [...steps.children].forEach((el, i) => el.classList.toggle("hit", hits.has(i)));
+    seqSync(b);
   }
   (function beatAnim() {
     const steps = $("#bbSteps");
@@ -450,6 +453,7 @@
       let cur = -1;
       if (BT.play) cur = Math.floor((((BT.pos + (performance.now() - btAt) / 1000 / BT.len) % 1) + 1) % 1 * n);
       [...steps.children].forEach((el, i) => el.classList.toggle("now", i === cur));
+      seqNow(cur);
     }
     requestAnimationFrame(beatAnim);
   })();
@@ -499,6 +503,164 @@
     if (d) send("beat_load", { name, data: d });
   }
   $("#bbPresets").addEventListener("change", (ev) => { const n = ev.target.value; ev.target.value = ""; if (n) loadBeat(n); });
+
+  // ---- 비트 찍기 (스텝 시퀀서): 칸 위치 그대로 봇에 보내서 반복 → 와이파이 지연과 상관없이 박자가 정확
+  // 줄 = 소리 하나 (키트 패드 또는 악기 음), 칸 = 16분음표. 패턴 전체를 보내고, 봇은 돌던 자리 그대로 이어서 틀어요.
+  const NOTE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const SQ = { bars: 2, rows: [], rev: -1, page: 0, timer: 0, inflight: false, want: -1 };
+  const srcKey = (s) => s.kit != null ? `k:${s.kit}:${s.i}` : `s:${s.inst}:${(s.notes || []).join(",")}:${s.dur}`;
+  function rowName(s) {
+    if (s.kit != null) {
+      const k = catalog.kits?.find((x) => x.key === s.kit);
+      const pad = k?.pads?.[s.i] ?? `#${s.i + 1}`;
+      return (k && s.kit !== "basic" ? k.emoji + " " : "") + pad;
+    }
+    const ins = (catalog.instruments || []).find((x) => x.key === s.inst);
+    const n = (s.notes || [])[0] ?? 60;
+    return `${ins?.emoji || "🎹"} ${ins?.label || s.inst} ${NOTE[n % 12]}${Math.floor(n / 12) - 1}${s.notes.length > 1 ? " 화음" : ""}`;
+  }
+  function rowHue(s) {
+    if (s.kit != null) { const k = catalog.kits?.find((x) => x.key === s.kit); return ((k?.hue ?? 200) + s.i * 23) % 360; }
+    return (catalog.instruments || []).find((x) => x.key === s.inst)?.hue ?? 280;
+  }
+  function seqDefaults() {   // 처음엔 기본 키트의 드럼 8줄
+    if (SQ.rows.length) return;
+    const basic = catalog.kits?.find((k) => k.key === "basic");
+    const idx = basic ? [0, 1, 2, 3, 4, 5, 7, 10].filter((i) => i < basic.pads.length) : [];
+    const kk = basic ? "basic" : kit;
+    (idx.length ? idx : [0, 1, 2, 3]).forEach((i) => SQ.rows.push({ src: { kit: kk, i }, g: 0.8, cells: new Map() }));
+  }
+  function seqSync(b) {
+    if (!catalog?.kits) return;
+    seqDefaults();
+    if (!SQ.timer && !SQ.inflight) {
+      if (b.bars !== SQ.bars) { SQ.bars = b.bars; SQ.page = Math.min(SQ.page, b.bars - 1); SQ.built = ""; }
+      // 다른 데서(녹음 · 자동 비트 · 불러오기 · 다른 사람) 패턴이 바뀌었으면 받아 오기
+      if (b.rev != null && b.rev !== SQ.rev && SQ.want !== b.rev) { SQ.want = b.rev; send("beat_get"); }
+    }
+    seqRender();
+  }
+  function seqFromServer(m) {
+    if (SQ.timer || SQ.inflight) return;   // 내가 고치는 중이면 내 것 우선
+    const d = m.data || {};
+    SQ.rev = m.rev; SQ.want = m.rev;
+    SQ.bars = d.bars || SQ.bars;
+    const n = SQ.bars * 16;
+    SQ.rows.forEach((r) => r.cells.clear());
+    for (const h of d.hits || []) {
+      const src = h.kit != null ? { kit: h.kit, i: h.i } : { inst: h.inst, notes: h.notes, dur: h.dur };
+      const key = srcKey(src);
+      let row = SQ.rows.find((r) => srcKey(r.src) === key);
+      if (!row) { row = { src, g: h.g ?? 0.8, cells: new Map() }; SQ.rows.push(row); }
+      row.cells.set(((Math.round((h.f || 0) * n) % n) + n) % n, h.g ?? row.g);
+    }
+    SQ.built = "";
+    seqRender();
+  }
+  function seqAck(m) { SQ.inflight = false; SQ.rev = m.rev; SQ.want = m.rev; }
+  function seqPush() {   // 고친 뒤 0.12초 모아서 한 번에
+    clearTimeout(SQ.timer);
+    SQ.timer = setTimeout(() => {
+      SQ.timer = 0;
+      const n = SQ.bars * 16;
+      const hits = SQ.rows.flatMap((r) => [...r.cells].map(([s, g]) => ({ ...r.src, g, f: s / n })));
+      SQ.inflight = true;
+      setTimeout(() => { SQ.inflight = false; }, 4000);   // 응답이 안 와도 4초 뒤엔 다시 받아 올 수 있게
+      send("beat_grid", { data: { bars: SQ.bars, hits } });
+    }, 120);
+  }
+  function seqRender() {
+    const box = $("#seqGrid"), n = SQ.bars * 16, p = SQ.page;
+    $("#seq").classList.toggle("fold", store.get("seqFold", "0") === "1");
+    $("#seqFold").classList.toggle("on", store.get("seqFold", "0") !== "1");
+    const pg = $("#seqPage");
+    pg.hidden = SQ.bars < 2;
+    if (pg.children.length !== SQ.bars) pg.innerHTML = Array.from({ length: SQ.bars }, (_, i) => `<button type="button" data-p="${i}">${i + 1}마디</button>`).join("");
+    [...pg.children].forEach((x, i) => x.classList.toggle("on", i === p));
+    $("#seqCopy").hidden = SQ.bars < 2;
+    const sig = SQ.rows.map((r) => srcKey(r.src)).join("|") + "#" + SQ.bars + "#" + (catalog.kits || []).length;
+    if (box.dataset.sig !== sig) {
+      box.dataset.sig = sig;
+      box.innerHTML = SQ.rows.map((r, ri) => `<div class="seq-row" data-r="${ri}" style="--h:${rowHue(r.src)}">` +
+        `<button type="button" class="seq-name" data-r="${ri}" title="눌러서 소리 듣기">${esc(rowName(r.src))}</button>` +
+        `<span class="seq-cells">${"<i></i>".repeat(16)}</span>` +
+        `<button type="button" class="x" data-rdel="${ri}" title="이 줄 빼기">✕</button></div>`).join("");
+    }
+    [...box.children].forEach((rowEl, ri) => {
+      const r = SQ.rows[ri];
+      [...rowEl.children[1].children].forEach((c, k) => c.classList.toggle("on", !!r?.cells.has(p * 16 + k)));
+    });
+    // 줄 추가 목록: 지금 고른 키트의 패드
+    const add = $("#seqAdd"), k = catalog.kits?.find((x) => x.key === kit);
+    const asig = kit + (k?.pads.length || 0);
+    if (k && add.dataset.sig !== asig) {
+      add.dataset.sig = asig;
+      add.innerHTML = `<option value="">＋ 줄 추가…</option>` + k.pads.map((label, i) => `<option value="${i}">${esc(k.emoji + " " + label)}</option>`).join("");
+    }
+  }
+  let seqLastNow = -2;
+  function seqNow(cur) {
+    if (cur === seqLastNow) return;
+    seqLastNow = cur;
+    const col = Math.floor(cur / 16) === SQ.page ? cur % 16 : -1;
+    $$("#seqGrid .seq-cells").forEach((cells) => [...cells.children].forEach((c, k) => c.classList.toggle("now", k === col)));
+  }
+  let seqPaint = null;   // 끌어서 여러 칸: 첫 칸에서 켰으면 계속 켜고, 껐으면 계속 끔
+  function seqCell(el) {
+    const rowEl = el.closest(".seq-row"), cells = el.parentElement;
+    if (!rowEl || !cells?.classList.contains("seq-cells")) return null;
+    return { r: SQ.rows[+rowEl.dataset.r], step: SQ.page * 16 + [...cells.children].indexOf(el), el };
+  }
+  function seqSet(c, on) {
+    if (!c?.r || c.r.cells.has(c.step) === on) return;
+    if (on) c.r.cells.set(c.step, c.r.g); else c.r.cells.delete(c.step);
+    c.el.classList.toggle("on", on);
+    seqPush();
+  }
+  $("#seqGrid").addEventListener("pointerdown", (ev) => {
+    const name = ev.target.closest(".seq-name");
+    if (name) { const r = SQ.rows[+name.dataset.r]; if (r?.src.kit != null) send("lp", { kit: r.src.kit, i: r.src.i }); return; }
+    const del = ev.target.closest("[data-rdel]");
+    if (del) { SQ.rows.splice(+del.dataset.rdel, 1); seqRender(); seqPush(); return; }
+    if (ev.target.tagName !== "I") return;
+    const c = seqCell(ev.target);
+    if (!c) return;
+    ev.preventDefault();
+    seqPaint = !c.r.cells.has(c.step);
+    seqSet(c, seqPaint);
+  });
+  $("#seqGrid").addEventListener("pointermove", (ev) => {
+    if (seqPaint === null) return;
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);   // 터치로 끌 때도 지나가는 칸을 찾게
+    if (el?.tagName === "I") seqSet(seqCell(el), seqPaint);
+  });
+  window.addEventListener("pointerup", () => { seqPaint = null; });
+  window.addEventListener("pointercancel", () => { seqPaint = null; });
+  $("#seqPage").addEventListener("click", (ev) => { const b = ev.target.closest("[data-p]"); if (b) { SQ.page = +b.dataset.p; seqLastNow = -2; seqRender(); } });
+  $("#seqCopy").addEventListener("click", () => {
+    const p = SQ.page;
+    for (const r of SQ.rows) {
+      const src = [...r.cells].filter(([s]) => Math.floor(s / 16) === p);
+      r.cells = new Map(src);
+      for (let q = 0; q < SQ.bars; q++) if (q !== p) for (const [s, g] of src) r.cells.set(q * 16 + (s % 16), g);
+    }
+    seqRender(); seqPush();
+    toast(`⧉ ${p + 1}마디를 모든 마디에 복사했어요`);
+  });
+  $("#seqAdd").addEventListener("change", (ev) => {
+    const i = ev.target.value; ev.target.value = "";
+    if (i === "") return;
+    const src = { kit, i: +i };
+    if (SQ.rows.some((r) => srcKey(r.src) === srcKey(src))) return toast("이미 있는 줄이에요.");
+    SQ.rows.push({ src, g: 0.8, cells: new Map() });
+    seqRender();
+  });
+  $("#seqWipe").addEventListener("click", () => {
+    if (!SQ.rows.some((r) => r.cells.size) || !confirm("찍은 칸을 모두 지울까요?")) return;
+    SQ.rows.forEach((r) => r.cells.clear());
+    seqRender(); seqPush();
+  });
+  $("#seqFold").addEventListener("click", () => { store.set("seqFold", store.get("seqFold", "0") === "1" ? "0" : "1"); seqRender(); });
   // ---- 설정 프리셋 (이 컴퓨터)
   function snapSettings() {
     const p = S?.player || {};

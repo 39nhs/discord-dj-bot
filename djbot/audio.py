@@ -601,7 +601,7 @@ class Mixer(discord.AudioSource):
         if p.failed:
             self.pending = None
             p.close()
-            self.emit("pending_failed", (p.track, p.error_text()))
+            self.emit("pending_failed", (p.track, p.error_text(), p.position))
             return
         c = self.current
         if c is None:
@@ -664,9 +664,10 @@ class Mixer(discord.AudioSource):
             return
         self._drop_next()
         failed = s.failed
-        err = s.error_text() if failed else ""
+        err = s.error_text() if failed else " / ".join(s._err)
+        pos = s.position
         s.close()
-        self.emit("ended", (s.track, failed, err))
+        self.emit("ended", (s.track, failed, err, pos))
 
     @staticmethod
     def _arr(frame: bytes) -> np.ndarray:

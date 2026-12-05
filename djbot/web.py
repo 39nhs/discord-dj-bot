@@ -1153,6 +1153,24 @@ class WebServer:
             raise OpError("저장할 비트가 없어요. 패드로 녹음하거나 🤖 자동 비트를 먼저 만들어 주세요.")
         await self._send(c, {"t": "beat_pattern", "name": str(d.get("name", ""))[:40], "data": data})
 
+    async def op_beat_grid(self, c: Conn, d: dict) -> None:
+        """비트 찍기: 칸을 켜고 끌 때마다 패턴 전체가 옴 → 바로 반복 재생 (알림 없이)."""
+        p = await self._ensure_voice(c)
+        data = d.get("data")
+        if not isinstance(data, dict):
+            raise OpError("패턴 형식이 이상해요.")
+        try:
+            await p.beat_grid(data)
+        except (ValueError, TypeError, KeyError) as e:
+            raise OpError(f"비트를 바꾸지 못했어요: {e}")
+        await self._send(c, {"t": "beat_rev", "rev": p.beat.rev, "id": d.get("id")})
+        self.kick()
+
+    async def op_beat_get(self, c: Conn, d: dict) -> None:
+        """비트 찍기 화면이 지금 패턴(누가 녹음 · 자동 비트 · 불러오기로 바꾼 것)을 받아 감."""
+        p = self._player(c)
+        await self._send(c, {"t": "beat_grid", "rev": p.beat.rev, "data": p.beat.export()})
+
     async def op_beat_load(self, c: Conn, d: dict) -> str:
         p = await self._ensure_voice(c)
         data = d.get("data")
