@@ -745,16 +745,29 @@ input.vfader::-webkit-slider-thumb { width: 26px; height: 14px; margin: 0 0 0 -1
 .seq.fold .seq-grid, .seq.fold .seq-hint, .seq.fold #seqPage, .seq.fold #seqCopy, .seq.fold #seqAdd, .seq.fold #seqWipe { display: none; }
 #bbSteps[hidden], #seqPage[hidden] { display: none; }
 .seq-grid { display: flex; flex-direction: column; gap: 3px; user-select: none; touch-action: none; }
-.seq-row { display: grid; grid-template-columns: minmax(64px, 120px) 1fr 22px; gap: 4px; align-items: center; }
+.seq-grid { overflow-x: auto; padding-bottom: 4px; }
+.seq-row { display: grid; grid-template-columns: minmax(64px, 120px) minmax(calc(var(--n, 16) * 13px), 1fr) 22px; gap: 4px; align-items: center; min-width: max-content; }
+.seq-name { position: sticky; left: 0; z-index: 1; }
 .seq-name { font-size: 12px; text-align: left; padding: 3px 6px; border-radius: 6px; border: 0; cursor: pointer;
   background: hsl(var(--h, 200) 45% 28%); color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .seq-name:active { filter: brightness(1.4); }
-.seq-cells { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; }
+.seq-cells { display: grid; grid-template-columns: repeat(var(--n, 16), minmax(11px, 1fr)); gap: 2px; }
 .seq-cells i { display: block; height: 24px; border-radius: 4px; background: rgba(255,255,255,.07); cursor: pointer; }
-.seq-cells i:nth-child(4n+1) { background: rgba(255,255,255,.13); }
+.seq-cells i.beat, .seq-cells i:first-child { background: rgba(255,255,255,.13); }
+.seq-cells i.bar { background: rgba(255,255,255,.13); margin-left: 6px; }
 .seq-cells i.on { background: hsl(var(--h, 200) 75% 55%); box-shadow: 0 0 6px hsl(var(--h, 200) 80% 50% / .6); }
 .seq-cells i.now { outline: 2px solid rgba(255,255,255,.85); outline-offset: -2px; }
-.seq-cells i:nth-child(4n+1):not(:first-child) { margin-left: 3px; }
 .seq-row .x { border: 0; background: none; color: inherit; opacity: .5; cursor: pointer; padding: 0; }
 .seq-row .x:hover { opacity: 1; }
-@media (max-width: 520px) { .seq-cells i { height: 20px; } .seq-row { grid-template-columns: 58px 1fr 18px; } }
+@media (max-width: 520px) { .seq-cells i { height: 20px; } .seq-row { grid-template-columns: 58px minmax(calc(var(--n, 16) * 13px), 1fr) 18px; } }
+/* 런치패드 탭 (PC): 비트 칸을 넓게 — 패드 카드가 두 칸을 쓰고 대기열은 아래에 가로 한 줄 */
+@media (min-width: 761px) {
+  .layout.lp-mode { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-areas: "deck pads pads" "add pads pads" "queue queue queue" "mixer mixer voice" "console console console"; }
+  .layout.lp-mode .qlist { grid-auto-flow: column; grid-auto-columns: minmax(280px, 300px); max-height: none; overflow-x: auto; overflow-y: hidden; padding-bottom: 6px; }
+}
+@media (min-width: 761px) and (max-width: 1180px) {
+  .layout.lp-mode { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "pads pads" "deck add" "queue queue" "mixer mixer" "voice voice" "console console"; }
+}
+.beatbar:has(.seq:not(.fold)) .bb-steps { display: none; }

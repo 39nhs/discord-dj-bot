@@ -332,7 +332,8 @@
     if (tab === "preset") renderMyPresets();
     if (tab === "keys") renderKeys();
     $("#djDeck").hidden = !isDJ;
-    $(".layout").classList.toggle("dj-mode", isDJ);   // PC: DJ 탭일 땐 가운데 칸을 넓게
+    $(".layout").classList.toggle("dj-mode", isDJ);
+    $(".layout").classList.toggle("lp-mode", tab === "lp");   // PC: 런치패드 탭일 땐 비트 칸을 넓게, 대기열은 아래 가로로   // PC: DJ 탭일 땐 가운데 칸을 넓게
     $("#sizeSeg").style.display = isDJ ? "none" : "";
     const items = isDJ ? [] : padItems();
     renderKitBar();
@@ -470,9 +471,9 @@
   $("#bbComp").addEventListener("change", (ev) => send("beat_set", { comp: +ev.target.value }));
   // ---- 자동 비트 · 내 비트
   let bbStyle = store.get("bbStyle", "auto");
-  const paintStyle = () => $$("#bbStyle button").forEach((x) => x.classList.toggle("on", x.dataset.v === bbStyle));
-  paintStyle();
-  $("#bbStyle").addEventListener("click", (ev) => { const b = ev.target.closest("[data-v]"); if (!b) return; bbStyle = b.dataset.v; store.set("bbStyle", bbStyle); paintStyle(); });
+  if (![...$("#bbStyle").options].some((o) => o.value === bbStyle)) bbStyle = "auto";
+  $("#bbStyle").value = bbStyle;
+  $("#bbStyle").addEventListener("change", (ev) => { bbStyle = ev.target.value; store.set("bbStyle", bbStyle); });
   ["bbDrums", "bbBass", "bbChords"].forEach((id) => {
     const el = $("#" + id);
     el.checked = store.get(id, "1") === "1";
@@ -507,7 +508,7 @@
   // ---- 비트 찍기 (스텝 시퀀서): 칸 위치 그대로 봇에 보내서 반복 → 와이파이 지연과 상관없이 박자가 정확
   // 줄 = 소리 하나 (키트 패드 또는 악기 음), 칸 = 16분음표. 패턴 전체를 보내고, 봇은 돌던 자리 그대로 이어서 틀어요.
   const NOTE = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-  const SQ = { bars: 2, rows: [], rev: -1, page: 0, timer: 0, inflight: false, want: -1 };
+  const SQ = { bars: 2, rows: [], rev: -1, timer: 0, inflight: false, want: -1 };
   const srcKey = (s) => s.kit != null ? `k:${s.kit}:${s.i}` : `s:${s.inst}:${(s.notes || []).join(",")}:${s.dur}`;
   function rowName(s) {
     if (s.kit != null) {
@@ -534,7 +535,7 @@
     if (!catalog?.kits) return;
     seqDefaults();
     if (!SQ.timer && !SQ.inflight) {
-      if (b.bars !== SQ.bars) { SQ.bars = b.bars; SQ.page = Math.min(SQ.page, b.bars - 1); SQ.built = ""; }
+      if (b.bars !== SQ.bars) SQ.bars = b.bars;
       // 다른 데서(녹음 · 자동 비트 · 불러오기 · 다른 사람) 패턴이 바뀌었으면 받아 오기
       if (b.rev != null && b.rev !== SQ.rev && SQ.want !== b.rev) { SQ.want = b.rev; send("beat_get"); }
     }
@@ -554,7 +555,6 @@
       if (!row) { row = { src, g: h.g ?? 0.8, cells: new Map() }; SQ.rows.push(row); }
       row.cells.set(((Math.round((h.f || 0) * n) % n) + n) % n, h.g ?? row.g);
     }
-    SQ.built = "";
     seqRender();
   }
   function seqAck(m) { SQ.inflight = false; SQ.rev = m.rev; SQ.want = m.rev; }
@@ -570,25 +570,22 @@
     }, 120);
   }
   function seqRender() {
-    const box = $("#seqGrid"), n = SQ.bars * 16, p = SQ.page;
+    const box = $("#seqGrid"), n = SQ.bars * 16;
     $("#seq").classList.toggle("fold", store.get("seqFold", "0") === "1");
     $("#seqFold").classList.toggle("on", store.get("seqFold", "0") !== "1");
-    const pg = $("#seqPage");
-    pg.hidden = SQ.bars < 2;
-    if (pg.children.length !== SQ.bars) pg.innerHTML = Array.from({ length: SQ.bars }, (_, i) => `<button type="button" data-p="${i}">${i + 1}마디</button>`).join("");
-    [...pg.children].forEach((x, i) => x.classList.toggle("on", i === p));
     $("#seqCopy").hidden = SQ.bars < 2;
+    box.style.setProperty("--n", n);
     const sig = SQ.rows.map((r) => srcKey(r.src)).join("|") + "#" + SQ.bars + "#" + (catalog.kits || []).length;
     if (box.dataset.sig !== sig) {
       box.dataset.sig = sig;
       box.innerHTML = SQ.rows.map((r, ri) => `<div class="seq-row" data-r="${ri}" style="--h:${rowHue(r.src)}">` +
         `<button type="button" class="seq-name" data-r="${ri}" title="눌러서 소리 듣기">${esc(rowName(r.src))}</button>` +
-        `<span class="seq-cells">${"<i></i>".repeat(16)}</span>` +
+        `<span class="seq-cells">${Array.from({ length: n }, (_, k) => `<i class="${k % 16 === 0 && k ? "bar" : k % 4 === 0 ? "beat" : ""}"></i>`).join("")}</span>` +
         `<button type="button" class="x" data-rdel="${ri}" title="이 줄 빼기">✕</button></div>`).join("");
     }
     [...box.children].forEach((rowEl, ri) => {
       const r = SQ.rows[ri];
-      [...rowEl.children[1].children].forEach((c, k) => c.classList.toggle("on", !!r?.cells.has(p * 16 + k)));
+      [...rowEl.children[1].children].forEach((c, k) => c.classList.toggle("on", !!r?.cells.has(k)));
     });
     // 줄 추가 목록: 지금 고른 키트의 패드
     const add = $("#seqAdd"), k = catalog.kits?.find((x) => x.key === kit);
@@ -602,14 +599,13 @@
   function seqNow(cur) {
     if (cur === seqLastNow) return;
     seqLastNow = cur;
-    const col = Math.floor(cur / 16) === SQ.page ? cur % 16 : -1;
-    $$("#seqGrid .seq-cells").forEach((cells) => [...cells.children].forEach((c, k) => c.classList.toggle("now", k === col)));
+    $$("#seqGrid .seq-cells").forEach((cells) => [...cells.children].forEach((c, k) => c.classList.toggle("now", k === cur)));
   }
   let seqPaint = null;   // 끌어서 여러 칸: 첫 칸에서 켰으면 계속 켜고, 껐으면 계속 끔
   function seqCell(el) {
     const rowEl = el.closest(".seq-row"), cells = el.parentElement;
     if (!rowEl || !cells?.classList.contains("seq-cells")) return null;
-    return { r: SQ.rows[+rowEl.dataset.r], step: SQ.page * 16 + [...cells.children].indexOf(el), el };
+    return { r: SQ.rows[+rowEl.dataset.r], step: [...cells.children].indexOf(el), el };
   }
   function seqSet(c, on) {
     if (!c?.r || c.r.cells.has(c.step) === on) return;
@@ -636,16 +632,15 @@
   });
   window.addEventListener("pointerup", () => { seqPaint = null; });
   window.addEventListener("pointercancel", () => { seqPaint = null; });
-  $("#seqPage").addEventListener("click", (ev) => { const b = ev.target.closest("[data-p]"); if (b) { SQ.page = +b.dataset.p; seqLastNow = -2; seqRender(); } });
   $("#seqCopy").addEventListener("click", () => {
-    const p = SQ.page;
+    const p = 0;
     for (const r of SQ.rows) {
       const src = [...r.cells].filter(([s]) => Math.floor(s / 16) === p);
       r.cells = new Map(src);
       for (let q = 0; q < SQ.bars; q++) if (q !== p) for (const [s, g] of src) r.cells.set(q * 16 + (s % 16), g);
     }
     seqRender(); seqPush();
-    toast(`⧉ ${p + 1}마디를 모든 마디에 복사했어요`);
+    toast("⧉ 1마디를 나머지 마디에 복사했어요");
   });
   $("#seqAdd").addEventListener("change", (ev) => {
     const i = ev.target.value; ev.target.value = "";

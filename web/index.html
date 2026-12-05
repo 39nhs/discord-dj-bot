@@ -135,7 +135,12 @@
       </div>
       <div class="bb-row bb-auto">
         <button type="button" class="btn accent" id="bbAuto" title="지금 나오는 노래의 BPM · 박자 위치 · 키를 분석해서 어울리는 드럼 · 베이스 · 코드를 자동으로 찍고 노래 박자에 맞춰 반복해요">🤖 자동 비트</button>
-        <span class="seg" id="bbStyle" title="비트 스타일 (자동 = BPM 보고 고름)"><button data-v="auto">자동</button><button data-v="house">하우스</button><button data-v="hiphop">힙합</button><button data-v="trap">트랩</button></span>
+        <select id="bbStyle" class="bb-sel" title="비트 스타일 (자동 = 곡 BPM 보고 고름)">
+          <option value="auto">🎲 자동 (BPM 보고)</option><option value="house">🏠 하우스</option><option value="techno">⚙️ 테크노</option>
+          <option value="disco">🪩 디스코 · 펑크</option><option value="garage">🇬🇧 UK 개러지</option><option value="hiphop">🎤 힙합 (붐뱁)</option>
+          <option value="lofi">☕ 로파이</option><option value="trap">💣 트랩</option><option value="dnb">⚡ 드럼앤베이스</option>
+          <option value="reggaeton">🌴 레게톤</option><option value="afro">🥁 아프로비트</option><option value="jersey">🛏️ 저지 클럽</option>
+          <option value="rock">🎸 록</option></select>
         <label class="bb-f"><input type="checkbox" id="bbDrums"> 드럼</label>
         <label class="bb-f"><input type="checkbox" id="bbBass"> 베이스</label>
         <label class="bb-f" title="곡의 키에 맞춘 화음"><input type="checkbox" id="bbChords"> 코드</label>
@@ -150,8 +155,7 @@
         <div class="seq-head">
           <button type="button" class="chip on" id="seqFold" title="비트 찍기 칸 접기 / 펴기">✏️ 비트 찍기</button>
           <small class="seq-hint">칸을 누르면 바로 봇이 반복해서 틀어요 (끌면 여러 칸) · 친 타이밍이 아니라 칸 위치 그대로라 박자가 안 밀려요</small>
-          <span class="seg" id="seqPage" title="몇 번째 마디를 보고 있는지"></span>
-          <button type="button" class="chip" id="seqCopy" title="지금 보고 있는 마디를 다른 마디에 모두 복사">⧉ 모든 마디에 복사</button>
+          <button type="button" class="chip" id="seqCopy" title="1마디에 찍은 걸 나머지 마디에 모두 복사">⧉ 1마디를 전체에 복사</button>
           <select id="seqAdd" class="bb-sel" title="지금 고른 키트의 패드를 줄로 추가"><option value="">＋ 줄 추가…</option></select>
           <button type="button" class="chip" id="seqWipe" title="찍은 칸 모두 지우기 (줄은 그대로)">🧹 비우기</button>
         </div>
