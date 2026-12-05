@@ -120,9 +120,10 @@ class Resolver:
             return tracks, name
 
         vm = YT_ID_RE.search(query)
-        if vm and "youtu" in query and "list=" in query and "/playlist" not in query:
-            # 영상 보다가 복사한 링크(…watch?v=…&list=RD… 믹스 · 재생목록 안의 영상)는 그 영상 하나만.
-            # 재생목록 전체는 …/playlist?list=… 링크로 넣으면 돼요.
+        lm = re.search(r"[?&]list=([A-Za-z0-9_-]+)", query)
+        if vm and lm and "youtu" in query and lm.group(1).startswith("RD"):
+            # 유튜브가 자동으로 만든 믹스(list=RD…, 끝없이 200곡)에서 복사한 링크는 그 영상 하나만.
+            # 사람이 만든 재생목록(list=PL… 등)은 영상 링크여도 재생목록 전체를 넣음.
             query = f"https://www.youtube.com/watch?v={vm.group(1)}"
         target = query if URL_RE.match(query) else f"ytsearch1:{query}"
         single_yt = bool(YT_ID_RE.search(query)) and "list=" not in query and "youtu" in query

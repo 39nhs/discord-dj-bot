@@ -771,3 +771,7 @@ input.vfader::-webkit-slider-thumb { width: 26px; height: 14px; margin: 0 0 0 -1
     grid-template-areas: "pads pads" "deck add" "queue queue" "mixer mixer" "voice voice" "console console"; }
 }
 .beatbar:has(.seq:not(.fold)) .bb-steps { display: none; }
+
+/* 대기열이 비었을 때 다음에 나올 자동재생 곡 (번호 없이, 흐리게) */
+.qlist li.auto-next { counter-increment: none; opacity: .75; border-style: dashed; }
+.qlist li.auto-next::before { content: "🤖"; font-size: 12px; }

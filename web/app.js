@@ -1030,9 +1030,10 @@
   // ------------------------------------------------------------------ 대기열
   function renderQueue(p) {
     const ol = $("#queue");
-    const sig = (p.queue || []).map((t) => t.qid).join(",");
+    const an = p.auto_next;
+    const sig = (p.queue || []).map((t) => t.qid).join(",") + "|" + (an ? an.qid : "");
     $("#qCount").textContent = `${p.queue_len || 0}곡`;
-    $("#qEmpty").hidden = !!(p.queue && p.queue.length);
+    $("#qEmpty").hidden = !!(p.queue && p.queue.length) || !!an;
     if (ol.dataset.sig === sig) return;
     ol.dataset.sig = sig;
     ol.innerHTML = (p.queue || []).map((t) => `
@@ -1044,7 +1045,11 @@
           <button class="mini" data-q="top" title="맨 위로">⤒</button>
           <button class="mini" data-q="remove" title="빼기">✕</button>
         </div>
-      </li>`).join("") + (p.queue_len > (p.queue || []).length ? `<li class="more">… 외 ${p.queue_len - p.queue.length}곡</li>` : "");
+      </li>`).join("") + (p.queue_len > (p.queue || []).length ? `<li class="more">… 외 ${p.queue_len - p.queue.length}곡</li>` : "") +
+      (an ? `<li class="auto-next" title="대기열이 비어 있어서, 지금 곡이 끝나면 자동재생으로 이 곡이 나와요 (곡을 넣으면 넣은 곡이 먼저)">
+        <img src="${esc(an.thumb || "")}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+        <div class="qt"><b title="${esc(an.title)}">${esc(an.title)}</b><small><em class="qauto">🤖 다음 자동 곡</em> ${esc(an.author || "")} · ${fmt(an.duration)}</small></div>
+      </li>` : "");
   }
   (() => {
     const ol = $("#queue");

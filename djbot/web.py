@@ -543,6 +543,8 @@ class WebServer:
             "volume": p.volume, "crossfade": p.crossfade, "autoplay": p.autoplay, "repeat": p.repeat,
             "sfx_volume": round(p.mixer.sfx_volume * 100),
             "queue": [track_dict(t) for t in p.queue[:100]], "queue_len": len(p.queue),
+            # 대기열이 비었을 때 지금 곡이 끝나면 나올 자동재생 곡 (대기열에는 안 들어 있음, 보여 주기만)
+            "auto_next": track_dict(p._auto_pick) if p._auto_pick is not None and p.autoplay and not p.queue else None,
             "history_len": len(p.history), "effects": p.effects.to_dict(), "presets": presets,
             "sfx": [{"key": k, "label": v} for k, v in p.sfx_names().items()],
             "holding": list(hold[1]) if hold else [],
