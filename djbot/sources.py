@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -76,6 +77,8 @@ class Resolver:
     def __init__(self, cfg) -> None:
         self.cfg = cfg
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ytdlp")
+        # 스트림 주소 얻기를 여러 개 동시에 하면 yt-dlp 가 가끔 유튜브가 거부(403)하는 주소를 줌 → 하나씩 차례로
+        self._stream_lock = threading.Lock()
         base: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -97,7 +100,10 @@ class Resolver:
         return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *args)
 
     def _extract(self, target: str, opts: dict) -> dict:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        if opts.get("extract_flat"):   # 목록 · 검색 결과만 (스트림 주소 없음) → 동시에 해도 됨
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(target, download=False)
+        with self._stream_lock, yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(target, download=False)
 
     # ---------- 공개 API ----------
@@ -111,6 +117,11 @@ class Resolver:
                 t.requester_id = requester_id
             return tracks, name
 
+        vm = YT_ID_RE.search(query)
+        if vm and "youtu" in query and "list=" in query and "/playlist" not in query:
+            # 영상 보다가 복사한 링크(…watch?v=…&list=RD… 믹스 · 재생목록 안의 영상)는 그 영상 하나만.
+            # 재생목록 전체는 …/playlist?list=… 링크로 넣으면 돼요.
+            query = f"https://www.youtube.com/watch?v={vm.group(1)}"
         target = query if URL_RE.match(query) else f"ytsearch1:{query}"
         single_yt = bool(YT_ID_RE.search(query)) and "list=" not in query and "youtu" in query
         if target.startswith("ytsearch1:") or single_yt:
