@@ -590,8 +590,8 @@ class WebServer:
         self._holds.clear()
         return "봇을 껐어요."
 
-    async def op_restart_bot(self, c: Conn, d: dict) -> str:
-        # 음성 채널에 있던 서버는 재시작 뒤 같은 채널에 다시 들어가서 듣던 곡(위치 포함)과 대기열을 이어서 튼다
+    def _snapshot(self) -> list:
+        """음성 채널에 있는 서버마다 (서버, 음성 채널, 글 채널, 지금 곡 + 대기열, 재생 위치)."""
         snap = []
         bot = self._bot()
         if bot and getattr(bot, "manager", None):
@@ -600,6 +600,43 @@ class WebServer:
                     tracks = ([p.current.copy()] if p.current else []) + [t.copy() for t in p.queue]
                     snap.append((p.guild.id, p.vc.channel.id, getattr(p.text_channel, "id", None),
                                  tracks, p.position() if p.current else 0.0))
+        return snap
+
+    RESUME_FIELDS = ("title", "url", "query", "duration", "author", "thumbnail", "source",
+                     "requester_id", "video_id", "is_live", "auto")
+
+    def save_resume(self) -> None:
+        """프로그램이 꺼질 때(업데이트 재시작 등) 음성 채널 · 대기열을 파일에 남김 → 다시 켜지면 이어서."""
+        snap = self._snapshot()
+        path = self.runner.cfg.data_dir / "resume.json"
+        if not snap:
+            return
+        data = {"at": time.time(), "snap": [
+            [gid, cid, tid, [{k: getattr(t, k) for k in self.RESUME_FIELDS} for t in tracks[:500]], pos]
+            for gid, cid, tid, tracks, pos in snap]}
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        log.info("꺼지기 전 음성 채널 · 대기열 저장 (%d개 서버)", len(snap))
+
+    def load_resume(self) -> None:
+        path = self.runner.cfg.data_dir / "resume.json"
+        if not path.exists():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            path.unlink()
+            if time.time() - float(data.get("at", 0)) > 15 * 60:
+                return   # 너무 오래전에 꺼졌으면 이어 틀지 않음
+            snap = [(int(g), int(c), int(t) if t else None, [Track(**tr) for tr in tracks], float(pos))
+                    for g, c, t, tracks, pos in data.get("snap", [])]
+        except Exception:
+            log.exception("이어 틀기 정보 읽기 실패")
+            return
+        if snap:
+            asyncio.create_task(self._rejoin(snap))
+
+    async def op_restart_bot(self, c: Conn, d: dict) -> str:
+        # 음성 채널에 있던 서버는 재시작 뒤 같은 채널에 다시 들어가서 듣던 곡(위치 포함)과 대기열을 이어서 튼다
+        snap = self._snapshot()
         await self.runner.stop()
         self._holds.clear()
         await self.runner.start()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -98,13 +99,24 @@ async def amain() -> None:
             webbrowser.open(web.url)
         except Exception:
             pass
+    stop = asyncio.Event()
+    if hasattr(signal, "SIGTERM"):
+        try:   # systemctl restart (업데이트) 때도 정리하고 꺼지도록
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass
     if runner.cfg.auto_start and runner.has_token:
         await runner.start()
+        web.load_resume()   # 업데이트로 재시작됐으면 같은 음성 채널로 돌아가서 듣던 곡 · 대기열 이어서
     elif not runner.has_token:
         log.info("봇 토큰이 아직 없어요. 웹 컨트롤러의 ‘설정’에서 넣어 주세요.")
     try:
-        await asyncio.Event().wait()
+        await stop.wait()
     finally:
+        try:
+            web.save_resume()
+        except Exception:
+            log.exception("이어 틀기 정보 저장 실패")
         await runner.stop()
         await web.close()
 
