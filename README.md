@@ -8,7 +8,7 @@
 - **이펙트 23종 동시 적용 + 이펙트마다 세기 조절(0~200%)**: 나이트코어, 베이퍼웨이브, 슬로우드, 8D, 노래방(보컬 줄이기), 리버브, 에코, 로파이, 전화기, 물속, 코러스, 페이저, 플랜저, 디스토션, 서브우퍼 등
 - **속도 / 피치 따로 조절**, **베이스·트레블**, **10밴드 EQ** + EQ 프리셋
 - **장르별 사운드 프리셋 72개 (16장르 × 4개 이상)**: 힙합 · 트랩/퐁크 · K-POP · EDM · 하우스 · 테크노 · 록/메탈 · 재즈/블루스 · R&B/소울 · 발라드/어쿠스틱 · 로파이/칠 · 레트로/시티팝 · 라틴/레게톤 · 클래식/OST · 상황별 · 재미 (목록은 아래 표)
-- **🎹 가상악기 (건반 탭)**: 피아노·일렉피아노·오르간·신스 리드·패드·스트링·브라스·베이스·808·플럭·벨·마림바·8비트 13종. 화면 건반 / PC 키보드 / **USB MIDI 키보드**(세기·서스테인 페달)로 연주, 누르는 동안 소리가 이어짐
+- **🎹 가상악기 (건반 탭)**: 그랜드 피아노 · 일렉 피아노(우를리처) · 일렉 그랜드(CP80) · 오르간 · 스트링(바이올린·첼로) · 브라스(트럼펫·호른) · 일렉 베이스 · 하프 · 글로켄슈필 · 마림바는 **실제 악기를 녹음한 무료 샘플**로, 신스 리드 · 패드 · 808 · 8비트는 합성음으로 (14종). 화면 건반 / PC 키보드 / **USB MIDI 키보드**(세기·서스테인 페달)로 연주, 누르는 동안 소리가 이어짐. 샘플이 없으면(다른 컴퓨터 등) 합성음으로 나와요
 - **🔁 구간 반복 (A-B)**: 버튼 하나로 — 처음 누르면 지금 위치(🅰)부터 8초(🅱)가 바로 반복, 그다음부터 누를 때마다 🅱 끝점 → 🅰 시작점이 번갈아 지금 위치로. 진행바의 A·B 손잡이를 끌어도 되고, 곡 박자에 맞춰 자동 조정돼서 끊김 없이 반복. 진행바에 초록색으로 표시되고, 지금 켜진 반복(한 곡 · 전체 · 구간 · 비트 · DJ 루프)이 재생 카드에 크게 보여요
 - **🎛️ 런치패드**: 4×4 또는 **8×4(32칸)** 패드 키트를 노래 위에 바로 겹쳐 연주 (기본 비트 · **코드 키트** 32칸 포함). **비트 녹음**(치는 대로 1/16 박자에 맞춰 쌓여서 계속 반복, 메트로놈·타이밍 보정·되돌리기), 내 소리 파일로 키트 만들기, USB MIDI 패드 컨트롤러 지원
 - **🤖 자동 비트**: 지금 곡의 BPM · 박자 위치 · 키를 분석해서 어울리는 드럼 · 베이스 · 코드(곡 키에 맞춘 화음)를 자동으로 찍고, 노래 박자에 맞춰 따라가며 반복 (스타일 12가지: 자동 · 하우스 · 테크노 · 디스코/펑크 · UK 개러지 · 힙합 · 로파이 · 트랩 · 드럼앤베이스 · 레게톤 · 아프로비트 · 저지 클럽 · 록)
@@ -303,7 +303,8 @@ djbot/
   launchpad.py      런치패드 키트 (소리 합성 + 메모리 캐시)
   autobeat.py       자동 비트 (곡 BPM · 키에 맞춘 드럼 · 베이스 · 코드 패턴)
   beat.py           런치패드 비트 녹음 / 반복 재생 (루프 스테이션, 노래 박자 따라가기)
-  instrument.py     가상악기 (실시간 합성 신스 13종, 건반 탭 · MIDI 키보드 · 코드 패드)
+  instrument.py     가상악기 (건반 탭 · MIDI 키보드 · 코드 패드). 샘플이 없으면 실시간 합성음
+  sampler.py        실제 녹음 샘플 악기 (SFZ 읽기 · 48kHz 캐시 · 세기 단계 · 반복 구간 · 뗄 때 소리)
   audio.py          FFmpeg PCM 스트림 + 실시간 믹서 (크로스페이드, 위치 정렬 교체, 효과음 오버레이)
   deck.py           실시간 DJ 도구 (필터·아이솔레이터, 루프·롤, 브레이크·스핀백·에코 아웃, 녹음, BPM·키 분석)
   effects.py        이펙트/EQ/속도/피치 → FFmpeg 필터 체인, 씬·EQ 프리셋
@@ -319,6 +320,24 @@ sfx/                내 효과음 파일 넣는 곳
 동작 방식: 곡마다 FFmpeg 프로세스가 오디오를 받아 필터를 걸고, 최대 15초 분량까지 미리 디코딩해 둡니다.
 믹서가 20ms 단위로 여러 스트림(지금 곡, 끝나가는 이전 곡, 효과음)을 섞어 디스코드로 보내요.
 이펙트를 바꾸면 새 필터로 같은 위치에서 스트림을 하나 더 띄우고, 준비되면 위치를 맞춘 뒤 짧게 크로스페이드해요.
+
+## 🎹 건반 악기 샘플 (출처 · 라이선스)
+
+샘플은 용량이 커서 저장소에는 없고 라즈베리파이의 `sfx/instruments/` 에만 있어요 (git 에서 제외).
+다른 컴퓨터에서 쓰려면 아래에서 받아 같은 폴더 구조로 풀면 돼요. 없으면 그 악기는 합성음으로 나와요.
+
+| 악기 | 샘플 | 만든 사람 · 출처 | 라이선스 |
+|---|---|---|---|
+| 그랜드 피아노 | Salamander Grand Piano V3 (야마하 C5) | Alexander Holm · [FreePats](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html) | CC-BY 3.0 |
+| 일렉 피아노 · 일렉 그랜드 | Wurlitzer EP200 · Yamaha CP80 (Greg Sullivan E-Pianos) | Greg Sullivan · [sfzinstruments](https://github.com/sfzinstruments/GregSullivan.E-Pianos) | CC-BY 3.0 |
+| 오르간 | Drawbar Organ Emulation | [FreePats](https://freepats.zenvoid.org/Organ/electric-organ.html) | CC0 |
+| 일렉 베이스 | Finger Bass YR | [FreePats](https://freepats.zenvoid.org/ElectricGuitar/clean-electric-bass.html) | CC0 |
+| 하프 | Concert Harp (Versilian 샘플) | [FreePats](https://freepats.zenvoid.org/OrchestralStrings/harp.html) | CC0 |
+| 스트링 · 브라스 · 글로켄슈필 · 마림바 | VSCO 2 Community Edition | Versilian Studios · [GitHub](https://github.com/sgossner/VSCO-2-CE) | CC0 |
+
+폴더: `sfx/instruments/salamander/…/SalamanderGrandPianoV3.sfz`, `epianos/…/Wurlitzer EP200/…`, `organ/…`, `bass/…`, `harp/…`,
+`vsco2/`(SFZ 브랜치에서 ViolinEnsSusVib · CelloEnsSusVib · TrumpetSus · FHornSus · Marimba · Glockenspiel 과 그 샘플 폴더만).
+처음 켤 때 샘플을 48kHz 로 한 번 풀어 `sfx/instruments/.cache/` 에 저장해요 (파이에서 몇 분). 그다음부터는 바로 켜져요.
 
 ## 5. 문제 해결
 

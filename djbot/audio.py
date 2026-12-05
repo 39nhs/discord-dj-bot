@@ -310,6 +310,7 @@ class Mixer(discord.AudioSource):
         self._idle = 0
         self.level = 0.0  # 최근 출력 레벨 (0~1), 패널 VU 미터용
         self.beat = None          # 런치패드 비트 루퍼 (beat.BeatLooper)
+        self.master_gain = self.MASTER_GAIN   # 출력 여유 (웹 믹서의 '출력 여유'로 조절, 기본 -6dB)
         self.keep_alive = 0       # 이 프레임 수만큼은 조용해도 송출을 끊지 않음 (패드가 바로 나오게)
         self.read_ms = 0.0        # 프레임 하나 만드는 평균 시간(ms), 진단용
         self.read_max = 0.0
@@ -788,7 +789,7 @@ class Mixer(discord.AudioSource):
             return SILENCE
         self._idle = 0
 
-        out *= self.MASTER_GAIN
+        out *= self.master_gain
         np.clip(out, -32768, 32767, out=out)
         peak = float(np.max(np.abs(out))) / 32768.0
         self.level = max(peak, self.level * 0.85)

@@ -75,6 +75,12 @@ class BotRunner:
         self.pads = PadBank(self.cfg.ffmpeg, self.cfg.sfx_dir / "launchpad")
         (self.cfg.sfx_dir / "launchpad").mkdir(exist_ok=True)
         self.pads.warm(next(iter(BUILTIN_KITS)))
+        # 건반 악기 실제 녹음 샘플 (sfx/instruments/ 에 있으면 백그라운드에서 불러 둠, 없으면 합성음)
+        from . import instrument
+        from .sampler import SampleBank
+        instrument.BANK = SampleBank(self.cfg.ffmpeg, self.cfg.sfx_dir / "instruments")
+        instrument.BANK.on_ready = self.pads.clear_synth
+        instrument.BANK.start()
         self.bot = None
         self.task: asyncio.Task | None = None
         self.status = "offline"  # offline | starting | online | stopping | error
@@ -522,6 +528,7 @@ class WebServer:
                 "connected": False, "channel": None, "current": None, "paused": False, "loading": False,
                 "tempo": 1.0, "volume": store.setting(g.id, "volume", r.cfg.default_volume),
                 "crossfade": store.setting(g.id, "crossfade", r.cfg.default_crossfade),
+                "headroom": store.setting(g.id, "headroom", -6.0),
                 "autoplay": bool(store.setting(g.id, "autoplay", False)), "repeat": "off",
                 "sfx_volume": store.setting(g.id, "sfx_volume", 80), "queue": [], "queue_len": 0,
                 "history_len": 0, "effects": EffectState().to_dict(), "presets": presets,
@@ -541,6 +548,7 @@ class WebServer:
             "current": track_dict(p.current) if p.current else None,
             "paused": p.is_paused, "loading": p.loading, "tempo": p.effects.tempo(),
             "volume": p.volume, "crossfade": p.crossfade, "autoplay": p.autoplay, "repeat": p.repeat,
+            "headroom": p.headroom,
             "sfx_volume": round(p.mixer.sfx_volume * 100),
             "queue": [track_dict(t) for t in p.queue[:100]], "queue_len": len(p.queue),
             # 대기열이 비었을 때 지금 곡이 끝나면 나올 자동재생 곡 (대기열에는 안 들어 있음, 보여 주기만)
@@ -874,6 +882,10 @@ class WebServer:
         p.set_volume(int(self._num(d, "v", 0, 200)))
         self._panel(p)
 
+    async def op_headroom(self, c: Conn, d: dict) -> None:
+        p = self._player(c)
+        p.set_headroom(self._num(d, "db", -18, 0))
+
     async def op_crossfade(self, c: Conn, d: dict) -> None:
         p = self._player(c)
         p.set_crossfade(round(self._num(d, "s", 0, 12), 1))
@@ -1199,6 +1211,8 @@ class WebServer:
             p.set_sfx_volume(int(self._num(d, "sfx_volume", 0, 200)))
         if "crossfade" in d:
             p.set_crossfade(self._num(d, "crossfade", 0, 12))
+        if "headroom" in d:
+            p.set_headroom(self._num(d, "headroom", -18, 0))
         if "autoplay" in d:
             p.set_autoplay(bool(d.get("autoplay")))
         bt = d.get("beat")

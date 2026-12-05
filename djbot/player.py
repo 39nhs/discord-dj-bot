@@ -134,6 +134,8 @@ class GuildPlayer:
         self._auto_pick: Track | None = None
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
+        self.headroom = float(self.store.setting(guild.id, "headroom", -6.0))
+        self.mixer.master_gain = 10 ** (self.headroom / 20)
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
 
         self.text_channel: discord.abc.Messageable | None = None
@@ -713,6 +715,14 @@ class GuildPlayer:
         self.mixer.volume = vol / 100
         self.store.set_setting(self.guild.id, "volume", vol)
         return vol
+
+    def set_headroom(self, db: float) -> float:
+        """출력 여유 (dB). 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 깨질 수 있음. 기본 -6dB."""
+        db = round(max(-18.0, min(0.0, float(db))), 1)
+        self.headroom = db
+        self.mixer.master_gain = 10 ** (db / 20)
+        self.store.set_setting(self.guild.id, "headroom", db)
+        return db
 
     def set_crossfade(self, sec: float) -> float:
         sec = max(0.0, min(12.0, float(sec)))
@@ -1445,7 +1455,9 @@ class GuildPlayer:
         self._ensure_playing()
 
     def note_off(self, note: int) -> None:
-        self.keys.note_off(note)
+        rv = self.keys.note_off(note)
+        if rv is not None:   # 샘플 악기의 뗄 때 소리 (피아노 댐퍼 등)
+            self.mixer.play_sfx(rv)
 
     def keys_state(self) -> dict:
         k = self.keys
@@ -1543,7 +1555,9 @@ class GuildPlayer:
         return {"inst": inst, "notes": notes, "dur": round(dur, 3), "g": g}
 
     async def render_src(self, src: dict) -> np.ndarray:
-        key = json.dumps({k: v for k, v in src.items() if k != "g"}, sort_keys=True)
+        from . import instrument
+        ver = instrument.BANK.version if instrument.BANK is not None and "inst" in src else 0
+        key = json.dumps({**{k: v for k, v in src.items() if k != "g"}, "_v": ver}, sort_keys=True)
         data = self._src_cache.get(key)
         if data is None:
             if "kit" in src:

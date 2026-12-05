@@ -47,7 +47,21 @@ class FxDef:
 
 
 def _echo(a: float) -> str:
-    return f"aecho=0.8:{_fmtn(min(0.95, 0.5 + 0.38 * a))}:140:{_fmtn(min(0.9, 0.35 * a))}"
+    """보컬에만 메아리: 보컬 대역(250Hz~5kHz)의 가운데 소리(보컬이 보통 가운데)만 따로 떼서 메아리를 만들고,
+    원래 노래는 그대로 둔 채 메아리만 더함. (예전: 노래 전체에 140ms 한 번 → 와우처럼 들림)"""
+    d = [min(0.9, x * a) for x in (0.6, 0.36, 0.2)]
+    return ("acrossover=split=250 5000:order=4th[el][em][eh];[em]asplit[ed][ew];"
+            "[ew]stereotools=mlev=1:slev=0.015625,"
+            f"aecho=in_gain=0:out_gain=1:delays=260|520|780:decays={_fmtn(d[0])}|{_fmtn(d[1])}|{_fmtn(d[2])}[ex];"
+            "[el][ed][eh][ex]amix=inputs=4:normalize=0")
+
+
+def _karaoke(a: float) -> str:
+    """보컬 줄이기: 보컬 대역(150Hz~6kHz)에서만 가운데 소리를 뺌. 저음(베이스 · 킥) · 고음(하이햇)은 그대로.
+    (예전: 모든 대역에서 가운데를 빼서, 가운데에 몰린 곡은 노래 전체가 거의 꺼졌음)"""
+    m = max(0.015625, 1 - 0.96 * min(1.0, a))
+    return (f"acrossover=split=150 6000:order=4th[kl][km][kh];[km]stereotools=mlev={_fmtn(m)}[km2];"
+            "[kl][km2][kh]amix=inputs=3:normalize=0")
 
 
 def _reverb(a: float) -> str:
@@ -62,8 +76,8 @@ _FX_LIST = [
     FxDef("daycore", "데이코어(슬로우드)", "🐌",
           lambda a: _rate(max(0.5, 1 - 0.1 * a)) + f",aecho=0.8:0.8:40|80:{_fmtn(0.25 * a)}|{_fmtn(0.15 * a)}", "살짝 느리게 + 공간감", tempo=0.9),
     FxDef("8d", "8D 오디오", "🎧", lambda a: f"apulsator=hz={_fmtn(0.08 * max(0.5, a))}:amount={_fmtn(min(1.0, 0.9 * a))}", "소리가 머리 주위를 회전"),
-    FxDef("karaoke", "노래방(보컬 줄이기)", "🎤", lambda a: f"stereotools=mlev={_fmtn(max(0.015625, 1 - 0.96 * min(1.0, a)))}", "가운데 보컬을 줄임"),
-    FxDef("echo", "에코", "🗻", _echo, "메아리"),
+    FxDef("karaoke", "노래방(보컬 줄이기)", "🎤", _karaoke, "보컬 대역의 가운데 소리만 줄임 (베이스 · 드럼은 그대로)"),
+    FxDef("echo", "에코", "🗻", _echo, "보컬에만 메아리"),
     FxDef("reverb", "리버브(홀)", "⛪", _reverb, "넓은 공간 울림"),
     FxDef("lofi", "로파이", "📻", lambda a: f"highpass=f={_fmtn(_geo(20, 120, a))},lowpass=f={_fmtn(_geo(16000, 3600, a))},"
           f"acrusher=bits={_fmtn(max(4, 16 - 4 * a))}:mix={_fmtn(min(1.0, 0.3 * a))}:mode=log:aa=1", "먹먹한 빈티지"),

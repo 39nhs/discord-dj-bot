@@ -210,6 +210,11 @@
 
   function renderControls(p) {
     setRange($("#vol"), p.volume); $("#volVal").textContent = (dragging.has($("#vol")) ? $("#vol").value : p.volume) + "%";
+    if (p.headroom != null) {
+      setRange($("#hr"), p.headroom);
+      const hr = dragging.has($("#hr")) ? +$("#hr").value : p.headroom;
+      $("#hrVal").textContent = (hr > 0 ? "+" : "") + hr + "dB" + (hr === -6 ? " (기본)" : hr > -3 ? " · 깨질 수 있음" : "");
+    }
     setRange($("#xf"), p.crossfade);
     const xf = dragging.has($("#xf")) ? +$("#xf").value : p.crossfade;
     $("#xfVal").textContent = xf ? xf + "초" : "끔 (갭리스)";
@@ -661,7 +666,7 @@
   // ---- 설정 프리셋 (이 컴퓨터)
   function snapSettings() {
     const p = S?.player || {};
-    const out = { volume: p.volume, sfx_volume: p.sfx_volume, crossfade: p.crossfade, autoplay: p.autoplay, kit, keys: { inst: kInst, vol: p.keys?.vol ?? 100 }, saved: Date.now() };
+    const out = { volume: p.volume, sfx_volume: p.sfx_volume, crossfade: p.crossfade, headroom: p.headroom, autoplay: p.autoplay, kit, keys: { inst: kInst, vol: p.keys?.vol ?? 100 }, saved: Date.now() };
     if (p.effects) out.fx = p.effects;
     if (BT) out.beat = { bars: BT.bars, quant: BT.quant, comp: BT.comp, metro: BT.metro, follow: !!BT.follow };
     return out;
@@ -1013,6 +1018,7 @@
       if (el.dataset.fx) showFxVal(el.dataset.fx, +el.value);
       if (el.id === "vol") $("#volVal").textContent = el.value + "%";
       if (el.id === "xf") $("#xfVal").textContent = +el.value ? el.value + "초" : "끔 (갭리스)";
+      if (el.id === "hr") $("#hrVal").textContent = el.value + "dB";
       if (el.id === "sfxVol") $("#sfxVal").textContent = el.value + "%";
       const wait = gap - (performance.now() - last);
       if (wait <= 0) fire(); else if (!timer) timer = setTimeout(fire, wait);

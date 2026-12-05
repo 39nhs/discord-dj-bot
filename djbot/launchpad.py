@@ -470,6 +470,13 @@ class PadBank:
         except Exception as e:
             log.warning("패드 렌더 실패 %s/%d: %s", kit, idx, e)
 
+    def clear_synth(self) -> None:
+        """악기(건반) 소리로 만든 코드 · 베이스 패드 캐시 비우기 → 다음에 칠 때 실제 녹음 샘플로 새로 만듦."""
+        with self._lock:
+            for k in [k for k in self._cache if k[0] in BUILTIN_KITS and 0 <= k[1] < len(BUILTIN_KITS[k[0]].pads)
+                      and BUILTIN_KITS[k[0]].pads[k[1]].synth]:
+                del self._cache[k]
+
     def clear_user(self) -> None:
         with self._lock:
             for k in [k for k in self._cache if k[0].startswith("user:")]:

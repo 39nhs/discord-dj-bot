@@ -190,21 +190,45 @@ class Inst:
     gain: float = 1.0
 
 
+# 이름 옆 괄호 = 실제 녹음 샘플 (sfx/instruments/ 에 샘플이 있으면 그걸로, 없으면 아래 합성음으로)
 INSTRUMENTS: dict[str, Inst] = {i.key: i for i in [
-    Inst("piano", "피아노", "🎹", 210, piano, release=0.35, sustain=False, max_sec=8),
-    Inst("epiano", "일렉 피아노", "🎵", 30, epiano, release=0.4, sustain=False, max_sec=7),
+    Inst("piano", "그랜드 피아노", "🎹", 210, piano, release=0.35, sustain=False, max_sec=8),
+    Inst("epiano", "일렉 피아노 (우를리처)", "🎵", 30, epiano, release=0.4, sustain=False, max_sec=7),
+    Inst("cp80", "일렉 그랜드 (CP80)", "🎼", 260, piano, release=0.35, sustain=False, max_sec=8),
     Inst("organ", "오르간", "⛪", 45, organ, attack=0.01, release=0.08),
     Inst("lead", "신스 리드", "⚡", 290, lead, attack=0.006, release=0.18),
     Inst("pad", "신스 패드", "🌌", 250, synth_pad, attack=0.45, release=1.2, gain=1.1),
-    Inst("strings", "스트링", "🎻", 15, strings, attack=0.18, release=0.6),
-    Inst("brass", "브라스", "🎺", 50, brass, attack=0.03, release=0.15),
-    Inst("bass", "베이스", "🎸", 180, bass, attack=0.005, release=0.1),
+    Inst("strings", "스트링 (바이올린 · 첼로)", "🎻", 15, strings, attack=0.18, release=0.6),
+    Inst("brass", "브라스 (트럼펫 · 호른)", "🎺", 50, brass, attack=0.03, release=0.15),
+    Inst("bass", "일렉 베이스", "🎸", 180, bass, attack=0.005, release=0.1),
     Inst("808", "808 베이스", "💣", 0, bass808, attack=0.003, release=0.25, sustain=False, max_sec=4),
-    Inst("pluck", "플럭", "🪕", 140, pluck, release=0.2, sustain=False, max_sec=3),
-    Inst("bell", "벨", "🔔", 190, bell, release=0.8, sustain=False, max_sec=5),
+    Inst("pluck", "하프", "🪕", 140, pluck, release=0.2, sustain=False, max_sec=3),
+    Inst("bell", "글로켄슈필", "🔔", 190, bell, release=0.8, sustain=False, max_sec=5),
     Inst("marimba", "마림바", "🪵", 25, marimba, release=0.15, sustain=False, max_sec=2),
     Inst("chip", "8비트", "👾", 120, chip, attack=0.002, release=0.05, gain=2.6),
 ]}
+
+
+# 실제 녹음 샘플 악기 (봇이 켜질 때 web.BotRunner 가 채움). 없으면 합성음
+BANK = None
+
+
+def _make_voice(key: str, note: int, vel: int, gain: float) -> "Voice | None":
+    """샘플이 있으면 샘플 음, 없으면 합성음."""
+    sb = BANK.get(key) if BANK is not None else None
+    if sb is not None:
+        v = sb.voice(note, vel, gain)
+        if v is not None:
+            v.vel = vel
+            v.inst_key = key
+            return v
+    ins = INSTRUMENTS.get(key)
+    if ins is None:
+        return None
+    v = Voice(ins, note, vel, gain)
+    v.vel = vel
+    v.inst_key = key
+    return v
 
 
 def catalog() -> list[dict]:
@@ -276,8 +300,8 @@ class Keyboard:
         self.last = 0.0
 
     def note_on(self, note: int, vel: int, inst: str | None = None) -> Voice | None:
-        ins = INSTRUMENTS.get(inst or self.inst)
-        if ins is None or not 0 <= note <= 127:
+        key = inst or self.inst
+        if key not in INSTRUMENTS or not 0 <= note <= 127:
             return None
         with self.lock:
             old = self.held.pop(note, None)
@@ -286,20 +310,30 @@ class Keyboard:
             self.voices = [v for v in self.voices if not v.finished]
             while len(self.voices) >= MAX_VOICES:      # 오래된 음부터 빨리 정리
                 self.voices.pop(0).release(fast=True)
-            v = Voice(ins, note, vel, self.gain)
+            v = _make_voice(key, note, vel, self.gain)
+            if v is None:
+                return None
             self.held[note] = v
             self.voices.append(v)
             return v
 
-    def note_off(self, note: int) -> None:
+    def note_off(self, note: int):
+        """건반을 뗌. 샘플 악기에 '뗄 때 소리'(피아노 댐퍼 등)가 있으면 그 음을 돌려줌 (믹서에 넣어 틀기)."""
         with self.lock:
             v = self.held.pop(note, None)
             if v is None:
-                return
+                return None
             if self.pedal:
                 self.sustained.append(v)
-            else:
-                v.release()
+                return None
+            v.release()
+            sb = BANK.get(getattr(v, "inst_key", "")) if BANK is not None else None
+            if sb is not None:
+                rv = sb.voice(note, getattr(v, "vel", 100), self.gain, "release", held=v.n / SR)
+                if rv is not None:
+                    self.voices.append(rv)
+                    return rv
+            return None
 
     def set_pedal(self, down: bool) -> None:
         with self.lock:
@@ -321,7 +355,7 @@ class Keyboard:
     def render_chord(self, inst: str, notes: list[int], dur: float, vel: int = 100) -> bytes:
         """패드용: 화음을 dur 초 동안 누른 소리를 PCM으로 (런치패드 코드 패드에 씀)."""
         ins = INSTRUMENTS[inst]
-        vs = [Voice(ins, n, vel, 1.0 / max(1.0, len(notes) ** 0.6)) for n in notes]
+        vs = [v for v in (_make_voice(inst, n, vel, 1.0 / max(1.0, len(notes) ** 0.6)) for n in notes) if v is not None]
         hold = int(dur * SR / FRAME_SAMPLES)
         out: list[np.ndarray] = []
         for i in range(hold + int((ins.release + 0.1) * SR / FRAME_SAMPLES) + 1):
