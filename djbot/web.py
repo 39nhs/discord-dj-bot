@@ -86,6 +86,7 @@ class BotRunner:
         self.status = "offline"  # offline | starting | online | stopping | error
         self.error: str | None = None
         self.note: str | None = None      # 켜져 있지만 알려 줄 것 (예: 메시지 내용 인텐트 꺼짐)
+        self._net_fails = 0               # 네트워크 문제로 연속 실패한 횟수 (다시 켜기 간격)
 
     @property
     def has_token(self) -> bool:
@@ -94,6 +95,7 @@ class BotRunner:
     def _ready(self, _bot) -> None:
         self.status = "online"
         self.error = None
+        self._net_fails = 0
 
     async def start(self, message_content: bool = True) -> None:
         from .client import DJBot
@@ -114,6 +116,7 @@ class BotRunner:
     async def _run(self, bot, token: str) -> None:
         err = None
         retry = False
+        net = False
         try:
             await bot.start(token)
         except discord.LoginFailure:
@@ -125,9 +128,10 @@ class BotRunner:
                 err = "개발자 포털에서 필요한 인텐트가 꺼져 있어요."
         except asyncio.CancelledError:
             pass
-        except Exception as e:  # 네트워크 등
+        except Exception as e:  # 네트워크 등 → 잠깐 인터넷(DNS)이 끊긴 경우가 많아서 알아서 다시 켬
             log.exception("봇 실행 오류")
             err = f"{type(e).__name__}: {e}"
+            net = True
         finally:
             if not bot.is_closed():
                 try:
@@ -142,8 +146,19 @@ class BotRunner:
                     log.warning("MESSAGE CONTENT 인텐트가 꺼져 있어요 → 그 인텐트 없이 다시 켜요 "
                                 "(채팅 신청은 @봇 멘션으로만 동작). 개발자 포털 → Bot 에서 켜면 제목만 써도 돼요.")
                     asyncio.get_running_loop().call_soon(lambda: asyncio.ensure_future(self.start(False)))
+                elif net:
+                    delay = min(60, 5 * 2 ** self._net_fails)
+                    self._net_fails += 1
+                    self.error = f"디스코드 연결 실패 → {delay}초 뒤 다시 켜요 ({err[:80]})"
+                    log.warning("디스코드 연결 실패 → %d초 뒤 다시 켜기 (%d번째)", delay, self._net_fails)
+                    asyncio.ensure_future(self._retry_start(delay, bot.intents.message_content))
                 else:
                     log.info("봇 꺼짐%s", f" ({err})" if err else "")
+
+    async def _retry_start(self, delay: float, message_content: bool) -> None:
+        await asyncio.sleep(delay)
+        if self.bot is None and self.status == "error":   # 그 사이 사람이 끄거나 켜지 않았으면
+            await self.start(message_content)
 
     async def stop(self) -> None:
         bot, task = self.bot, self.task
@@ -656,13 +671,13 @@ class WebServer:
         return "봇을 다시 켜는 중이에요…"
 
     async def _rejoin(self, snap: list) -> None:
-        for _ in range(120):            # 최대 60초 기다림
+        for _ in range(1200):           # 최대 10분 기다림 (인터넷이 잠깐 끊겨도 봇이 다시 켜질 때까지)
             await asyncio.sleep(0.5)
             bot = self._bot()
             if self.runner.status == "online" and bot and bot.is_ready() and bot.manager:
                 break
-            if self.runner.status in ("error", "offline") and self.runner.bot is None:
-                return
+            if self.runner.status == "offline" and self.runner.bot is None:
+                return   # 사람이 끈 경우만 포기 (연결 실패는 알아서 다시 켜므로 기다림)
         else:
             return
         for gid, cid, tid, tracks, pos in snap:
