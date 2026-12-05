@@ -74,9 +74,9 @@
         <span>볼륨 <b id="volVal">70%</b></span>
         <input type="range" id="vol" min="0" max="200" step="1" value="70" data-send="volume" data-arg="v">
       </label>
-      <label class="fader" title="노래 · 패드 · 효과음 · 건반을 다 합친 소리가 깨지지 않게 남겨 두는 여유. 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 찢어질 수 있어요 (기본 -12dB)">
-        <span>출력 여유 <b id="hrVal">-12dB</b></span>
-        <input type="range" id="hr" min="-24" max="0" step="1" value="-12" data-send="headroom" data-arg="db">
+      <label class="fader" title="노래 · 패드 · 효과음 · 건반을 다 합친 소리가 깨지지 않게 남겨 두는 여유. 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 뭉개져요 — 일부러 뭉개지게 쓸 때 올리세요 (기본 -6dB: 볼륨 100 = 예전 50)">
+        <span>출력 여유 <b id="hrVal">-6dB</b></span>
+        <input type="range" id="hr" min="-24" max="0" step="1" value="-6" data-send="headroom" data-arg="db">
       </label>
       <label class="fader">
         <span>크로스페이드 <b id="xfVal">끔</b></span>

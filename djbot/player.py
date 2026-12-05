@@ -95,7 +95,7 @@ def _decode_analyze(ffmpeg: str, url: str, headers: dict | None) -> dict | None:
     return deck.full_analysis(np.frombuffer(r.stdout, dtype=np.float32))
 
 
-HEADROOM_DEFAULT = -12.0   # 출력 여유 기본값 (볼륨이 너무 커서 두 번 반으로: -6 → -12dB)
+HEADROOM_DEFAULT = -6.0    # 출력 여유 기본값: 볼륨 100 = 예전 50, 200 = 예전 100 (0에 가깝게 올리면 일부러 뭉개지게)
 NCUES = 8             # 핫큐 칸 수
 NEXT_MAX_AGE = 60.0   # 미리 열어 둔 다음 곡 스트림을 새로 여는 주기(초)
 
@@ -718,7 +718,7 @@ class GuildPlayer:
         return vol
 
     def set_headroom(self, db: float) -> float:
-        """출력 여유 (dB). 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 깨질 수 있음. 기본 -12dB."""
+        """출력 여유 (dB). 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 깨질 수 있음. 기본 -6dB."""
         db = round(max(-24.0, min(0.0, float(db))), 1)
         self.headroom = db
         self.mixer.master_gain = 10 ** (db / 20)

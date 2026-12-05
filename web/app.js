@@ -213,7 +213,7 @@
     if (p.headroom != null) {
       setRange($("#hr"), p.headroom);
       const hr = dragging.has($("#hr")) ? +$("#hr").value : p.headroom;
-      $("#hrVal").textContent = (hr > 0 ? "+" : "") + hr + "dB" + (hr === -12 ? " (기본)" : hr > -6 ? " · 깨질 수 있음" : "");
+      $("#hrVal").textContent = (hr > 0 ? "+" : "") + hr + "dB" + (hr === -6 ? " (기본)" : hr > -6 ? " · 뭉개짐" : "");
     }
     setRange($("#xf"), p.crossfade);
     const xf = dragging.has($("#xf")) ? +$("#xf").value : p.crossfade;

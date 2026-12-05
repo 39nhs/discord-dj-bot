@@ -543,7 +543,7 @@ class WebServer:
                 "connected": False, "channel": None, "current": None, "paused": False, "loading": False,
                 "tempo": 1.0, "volume": store.setting(g.id, "volume", r.cfg.default_volume),
                 "crossfade": store.setting(g.id, "crossfade", r.cfg.default_crossfade),
-                "headroom": store.setting(g.id, "headroom", -12.0),
+                "headroom": store.setting(g.id, "headroom", -6.0),
                 "autoplay": bool(store.setting(g.id, "autoplay", False)), "repeat": "off",
                 "sfx_volume": store.setting(g.id, "sfx_volume", 80), "queue": [], "queue_len": 0,
                 "history_len": 0, "effects": EffectState().to_dict(), "presets": presets,
