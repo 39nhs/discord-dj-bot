@@ -95,6 +95,7 @@ def _decode_analyze(ffmpeg: str, url: str, headers: dict | None) -> dict | None:
     return deck.full_analysis(np.frombuffer(r.stdout, dtype=np.float32))
 
 
+HEADROOM_DEFAULT = -12.0   # 출력 여유 기본값 (볼륨이 너무 커서 두 번 반으로: -6 → -12dB)
 NCUES = 8             # 핫큐 칸 수
 NEXT_MAX_AGE = 60.0   # 미리 열어 둔 다음 곡 스트림을 새로 여는 주기(초)
 
@@ -134,7 +135,7 @@ class GuildPlayer:
         self._auto_pick: Track | None = None
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
-        self.headroom = float(self.store.setting(guild.id, "headroom", -6.0))
+        self.headroom = float(self.store.setting(guild.id, "headroom", HEADROOM_DEFAULT))
         self.mixer.master_gain = 10 ** (self.headroom / 20)
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
 
@@ -717,8 +718,8 @@ class GuildPlayer:
         return vol
 
     def set_headroom(self, db: float) -> float:
-        """출력 여유 (dB). 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 깨질 수 있음. 기본 -6dB."""
-        db = round(max(-18.0, min(0.0, float(db))), 1)
+        """출력 여유 (dB). 0에 가까울수록 크게 나오지만 여러 소리가 겹치면 깨질 수 있음. 기본 -12dB."""
+        db = round(max(-24.0, min(0.0, float(db))), 1)
         self.headroom = db
         self.mixer.master_gain = 10 ** (db / 20)
         self.store.set_setting(self.guild.id, "headroom", db)

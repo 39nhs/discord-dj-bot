@@ -528,7 +528,7 @@ class WebServer:
                 "connected": False, "channel": None, "current": None, "paused": False, "loading": False,
                 "tempo": 1.0, "volume": store.setting(g.id, "volume", r.cfg.default_volume),
                 "crossfade": store.setting(g.id, "crossfade", r.cfg.default_crossfade),
-                "headroom": store.setting(g.id, "headroom", -6.0),
+                "headroom": store.setting(g.id, "headroom", -12.0),
                 "autoplay": bool(store.setting(g.id, "autoplay", False)), "repeat": "off",
                 "sfx_volume": store.setting(g.id, "sfx_volume", 80), "queue": [], "queue_len": 0,
                 "history_len": 0, "effects": EffectState().to_dict(), "presets": presets,
@@ -884,7 +884,7 @@ class WebServer:
 
     async def op_headroom(self, c: Conn, d: dict) -> None:
         p = self._player(c)
-        p.set_headroom(self._num(d, "db", -18, 0))
+        p.set_headroom(self._num(d, "db", -24, 0))
 
     async def op_crossfade(self, c: Conn, d: dict) -> None:
         p = self._player(c)
@@ -1212,7 +1212,7 @@ class WebServer:
         if "crossfade" in d:
             p.set_crossfade(self._num(d, "crossfade", 0, 12))
         if "headroom" in d:
-            p.set_headroom(self._num(d, "headroom", -18, 0))
+            p.set_headroom(self._num(d, "headroom", -24, 0))
         if "autoplay" in d:
             p.set_autoplay(bool(d.get("autoplay")))
         bt = d.get("beat")

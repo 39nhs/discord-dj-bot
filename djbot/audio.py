@@ -289,7 +289,7 @@ class Mixer(discord.AudioSource):
 
     PREPARE_LEAD = 25.0   # 곡 끝나기 이 시간(초) 전에 다음 곡 준비 요청
     IDLE_STOP_FRAMES = 100  # 2초간 아무 소리 없으면 송출 중단
-    MASTER_GAIN = 0.5       # 전체 출력 (볼륨 100 = 예전 50). 노래·패드·효과음 모두에 적용
+    MASTER_GAIN = 0.25      # 전체 출력 -12dB (볼륨 100 = 처음의 25). 노래·패드·효과음 모두에 적용
 
     def __init__(self, emit: EventCallback, volume: float = 0.7) -> None:
         self.lock = threading.RLock()
@@ -310,7 +310,7 @@ class Mixer(discord.AudioSource):
         self._idle = 0
         self.level = 0.0  # 최근 출력 레벨 (0~1), 패널 VU 미터용
         self.beat = None          # 런치패드 비트 루퍼 (beat.BeatLooper)
-        self.master_gain = self.MASTER_GAIN   # 출력 여유 (웹 믹서의 '출력 여유'로 조절, 기본 -6dB)
+        self.master_gain = self.MASTER_GAIN   # 출력 여유 (웹 믹서의 '출력 여유'로 조절, 기본 -12dB)
         self.keep_alive = 0       # 이 프레임 수만큼은 조용해도 송출을 끊지 않음 (패드가 바로 나오게)
         self.read_ms = 0.0        # 프레임 하나 만드는 평균 시간(ms), 진단용
         self.read_max = 0.0
