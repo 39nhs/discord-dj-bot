@@ -53,7 +53,7 @@
     </div>
 
     <div class="progress" id="progress" role="slider" aria-label="재생 위치" tabindex="0">
-      <div class="bar"><div class="ab" id="progAB" hidden></div><div class="fill" id="progFill"></div><div class="knob" id="progKnob"></div></div>
+      <div class="bar"><div class="ab" id="progAB" hidden></div><div class="abh" id="abHA" hidden title="끌어서 시작점 옮기기">A</div><div class="abh" id="abHB" hidden title="끌어서 끝점 옮기기">B</div><div class="fill" id="progFill"></div><div class="knob" id="progKnob"></div></div>
       <div class="times"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
     </div>
 
@@ -64,10 +64,9 @@
       <button class="tbtn" data-op="stop" title="정지">⏹</button>
     </div>
     <div class="abbar" id="abBar">
-      <button type="button" class="btn small" id="abA" title="지금 위치를 구간 반복 시작점으로">🅰 시작점</button>
-      <button type="button" class="btn small" id="abB" title="지금 위치를 끝점으로 → 바로 구간 반복 (시작점이 없으면 8초 전부터)">🅱 끝점</button>
-      <button type="button" class="btn small" id="abOff" title="구간 반복 끄기" hidden>✕ 구간 반복 끄기</button>
-      <span class="abinfo" id="abInfo">구간 반복: 🅰 · 🅱 를 차례로 누르세요</span>
+      <button type="button" class="btn small" id="abBtn" title="처음 누르면 지금 위치(🅰)부터 8초(🅱)가 바로 반복 · 그다음부터는 누를 때마다 🅱 끝점 → 🅰 시작점이 번갈아 지금 위치로">🔁 구간 반복</button>
+      <button type="button" class="btn small ghost" id="abOff" title="구간 반복 끄기" hidden>✕ 끄기</button>
+      <span class="abinfo" id="abInfo">누르면 지금 위치부터 바로 반복돼요</span>
     </div>
 
     <div class="faders">
@@ -134,6 +133,18 @@
         <label class="bb-f" title="녹음 중 박자 소리 (디스코드에도 들려요)"><input type="checkbox" id="bbMetro" checked> 메트로놈</label>
         <label class="bb-f" title="디스코드로 듣는 소리는 늦게 들려서, 그만큼 앞당겨 기록해요. 녹음한 게 박자보다 늦게 들리면 올리고, 빠르면 내리세요.">타이밍 보정 <input type="range" id="bbComp" min="0" max="500" step="10" value="200"> <b id="bbCompV">200ms</b></label>
       </div>
+      <div class="bb-row bb-auto">
+        <button type="button" class="btn accent" id="bbAuto" title="지금 나오는 노래의 BPM · 박자 위치 · 키를 분석해서 어울리는 드럼 · 베이스 · 코드를 자동으로 찍고 노래 박자에 맞춰 반복해요">🤖 자동 비트</button>
+        <span class="seg" id="bbStyle" title="비트 스타일 (자동 = BPM 보고 고름)"><button data-v="auto">자동</button><button data-v="house">하우스</button><button data-v="hiphop">힙합</button><button data-v="trap">트랩</button></span>
+        <label class="bb-f"><input type="checkbox" id="bbDrums"> 드럼</label>
+        <label class="bb-f"><input type="checkbox" id="bbBass"> 베이스</label>
+        <label class="bb-f" title="곡의 키에 맞춘 화음"><input type="checkbox" id="bbChords"> 코드</label>
+        <button type="button" class="chip" id="bbFollow" title="비트 루프를 노래의 박자 위치에 맞춰 계속 따라가게 (곡이 바뀌면 새 곡 박자로)">🔗 노래 박자 따라가기</button>
+        <span class="bb-sep"></span>
+        <button type="button" class="btn ghost" id="bbSave" title="지금 비트를 이 컴퓨터에 저장 (내 프리셋 탭에서도 관리)">💾 비트 저장</button>
+        <select id="bbPresets" class="bb-sel" title="이 컴퓨터에 저장한 비트 불러오기"><option value="">📂 내 비트…</option></select>
+        <span class="bb-label" id="bbLabel"></span>
+      </div>
       <div class="bb-steps" id="bbSteps"></div>
     </div>
     <div id="keysPanel" class="keys-panel" hidden>
@@ -145,6 +156,22 @@
         <button type="button" class="btn ghost" id="kpPanic" title="울리고 있는 소리 모두 끄기">🔇 모두 끄기</button>
       </div>
       <div class="piano" id="piano"></div>
+    </div>
+    <div id="myPresets" class="my-presets" hidden>
+      <div class="mp-sec">
+        <div class="mp-head"><b>⚙️ 이 컴퓨터에 저장한 설정</b><small>이펙트 · 세기 · 볼륨 · 크로스페이드 · 효과음 크기 · 자동재생 · 런치패드 키트 · 악기 · 비트 설정을 한 번에</small></div>
+        <div class="mp-list" id="mpSettings"></div>
+      </div>
+      <div class="mp-sec">
+        <div class="mp-head"><b>🥁 이 컴퓨터에 저장한 비트</b><small>런치패드 탭에서 녹음하거나 🤖 자동 비트로 만든 뒤 💾 비트 저장</small></div>
+        <div class="mp-list" id="mpBeats"></div>
+      </div>
+      <div class="mp-tools">
+        <button type="button" class="btn small accent" id="mpSave">＋ 지금 설정 저장</button>
+        <button type="button" class="btn small ghost" id="mpExport" title="다른 컴퓨터로 옮길 때">⬇ 파일로 내보내기</button>
+        <label class="btn small ghost" title="내보낸 파일 불러오기 (같은 이름은 덮어씀)">⬆ 파일 가져오기<input type="file" id="mpImport" accept=".json,application/json" hidden></label>
+      </div>
+      <div class="mp-head"><b>💾 서버에 저장한 소리</b><small>이 서버 사람들이 같이 쓰는 이펙트 프리셋</small></div>
     </div>
     <div id="padGrid" class="pad-grid size-m"></div>
     <div id="fxAmt" class="fx-amt" hidden></div>

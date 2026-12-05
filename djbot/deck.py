@@ -522,6 +522,19 @@ def full_analysis(m: np.ndarray) -> dict | None:
         lowf = flux
     res: dict = {"wave": w.tobytes(), "fps": WAVE_FPS, "dur": len(m) / sr,
                  "bpm": None, "offset": None, "key": None, "camelot": None}
+    # ---- 앞뒤 무음 (곡 사이 공백 줄이기): 절대 크기 기준 약 -55dB 아래가 이어지는 구간
+    absmax = float(np.abs(m).max()) or 1.0
+    frame_n = sr // WAVE_FPS
+    k = len(m) // frame_n
+    if k > 0:
+        rms = np.sqrt((m[: k * frame_n].reshape(k, frame_n) ** 2).mean(axis=1)) / absmax
+        loud = np.nonzero(rms > 10 ** (-55 / 20))[0]
+        if len(loud):
+            lead = loud[0] / WAVE_FPS
+            end = (loud[-1] + 1) / WAVE_FPS
+            res["lead"] = round(lead, 2) if 0.3 <= lead <= 20 else 0.0
+            tail = res["dur"] - end
+            res["end"] = round(end + 0.15, 2) if 0.6 <= tail <= 40 and end > res["dur"] * 0.5 else None
     fz = flux - flux.mean()
     if np.any(fz):
         L = len(fz)

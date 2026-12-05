@@ -161,7 +161,7 @@ class BotRunner:
 def track_dict(t: Track) -> dict:
     return {
         "qid": str(id(t)), "title": t.title, "author": t.author, "duration": t.duration,
-        "thumb": t.thumbnail, "link": t.link, "live": t.is_live, "source": t.source,
+        "thumb": t.thumbnail, "link": t.link, "live": t.is_live, "source": t.source, "auto": t.auto,
     }
 
 
@@ -900,7 +900,7 @@ class WebServer:
         if d.get("clear"):
             p.set_ab(None, None)
             return "구간 반복을 껐어요."
-        ab = p.set_ab(self._num(d, "a", 0, 86400), self._num(d, "b", 0, 86400))
+        ab = p.set_ab(self._num(d, "a", 0, 86400), self._num(d, "b", 0, 86400), bool(d.get("snap")))
         if ab is None:
             raise OpError("지금 곡에서는 구간 반복을 쓸 수 없어요.")
         return f"🔁 {fmt_time(ab[0])} ~ {fmt_time(ab[1])} 구간 반복"
@@ -1075,6 +1075,8 @@ class WebServer:
             if bpm and d.get("follow", True):
                 b.set_tempo(bpm=bpm)          # 노래가 나오고 있으면 그 BPM으로
         on = b.toggle_record()
+        if on and not b.hits and p.song_grid() and d.get("follow", True):
+            p.set_beat_follow(True)            # 노래 박자 위치에 맞춰 녹음 시작
         p.mixer.keep_awake(90)
         p._ensure_playing()
         return (f"⏺ 비트 녹음 시작 ({b.bpm:g} BPM · {b.bars}마디) — 패드를 치면 루프에 쌓여요"
@@ -1088,6 +1090,82 @@ class WebServer:
         p.mixer.keep_awake(90)
         p._ensure_playing()
         return "▶ 비트 반복 재생" if on else "⏸ 비트 멈춤"
+
+    async def op_beat_auto(self, c: Conn, d: dict) -> str:
+        """자동 비트: 지금 곡의 BPM · 박자 위치 · 키에 맞춘 패턴을 만들어 바로 반복."""
+        p = await self._ensure_voice(c)
+        try:
+            return await p.beat_auto(str(d.get("style", "auto")), drums=bool(d.get("drums", True)),
+                                     bass=bool(d.get("bass", True)), chords=bool(d.get("chords", True)),
+                                     bars=int(self._num(d, "bars", 1, 8)) if "bars" in d else 4)
+        except ValueError as e:
+            raise OpError(str(e))
+
+    async def op_beat_follow(self, c: Conn, d: dict) -> str:
+        p = self._player(c)
+        on = p.set_beat_follow(bool(d.get("on")))
+        if on and not p.song_grid():
+            return "🔗 노래 박자 따라가기 켬 — 곡 분석이 끝나면 맞춰져요"
+        return "🔗 비트 루프가 노래 박자를 따라가요" if on else "🔗 노래 박자 따라가기 끔"
+
+    async def op_beat_export(self, c: Conn, d: dict) -> None:
+        """지금 비트 패턴을 이 컴퓨터에 저장하도록 보내 줌."""
+        p = self._player(c)
+        data = p.beat.export()
+        if not data["hits"]:
+            raise OpError("저장할 비트가 없어요. 패드로 녹음하거나 🤖 자동 비트를 먼저 만들어 주세요.")
+        await self._send(c, {"t": "beat_pattern", "name": str(d.get("name", ""))[:40], "data": data})
+
+    async def op_beat_load(self, c: Conn, d: dict) -> str:
+        p = await self._ensure_voice(c)
+        data = d.get("data")
+        if not isinstance(data, dict):
+            raise OpError("패턴 형식이 이상해요.")
+        name = str(d.get("name", ""))[:40]
+        try:
+            n = await p.beat_load(data, name)
+        except (ValueError, TypeError, KeyError) as e:
+            raise OpError(f"비트를 불러오지 못했어요: {e}")
+        return f"🥁 ‘{name or '비트'}’ 불러옴 · 패드 {n}개 반복 재생"
+
+    async def op_settings_apply(self, c: Conn, d: dict) -> str:
+        """이 컴퓨터에 저장해 둔 설정 프리셋 적용 (이펙트 · 세기 · 볼륨 · 크로스페이드 · 비트 설정 · 악기)."""
+        p = self._player(c)
+        name = str(d.get("name", ""))[:40]
+        if isinstance(d.get("fx"), dict):
+            self._holds.pop(p.guild.id, None)
+            p.effects = EffectState.from_dict(d["fx"])
+            await self._apply_soon(p)
+        if "volume" in d:
+            p.set_volume(int(self._num(d, "volume", 0, 200)))
+        if "sfx_volume" in d:
+            p.set_sfx_volume(int(self._num(d, "sfx_volume", 0, 200)))
+        if "crossfade" in d:
+            p.set_crossfade(self._num(d, "crossfade", 0, 12))
+        if "autoplay" in d:
+            p.set_autoplay(bool(d.get("autoplay")))
+        bt = d.get("beat")
+        if isinstance(bt, dict):
+            b = p.beat
+            if "bars" in bt:
+                b.set_tempo(bars=int(self._num(bt, "bars", 1, 8)))
+            if "quant" in bt:
+                q = int(self._num(bt, "quant", 0, 16))
+                b.quant = q if q in (0, 8, 16) else 16
+            if "comp" in bt:
+                b.comp = self._num(bt, "comp", 0, 600) / 1000
+            if "metro" in bt:
+                b.metro = bool(bt.get("metro"))
+            if "follow" in bt:
+                p.set_beat_follow(bool(bt.get("follow")))
+        ks = d.get("keys")
+        if isinstance(ks, dict):
+            if ks.get("inst") in INSTRUMENTS:
+                p.keys.inst = ks["inst"]
+            if "vol" in ks:
+                p.keys.gain = self._num(ks, "vol", 0, 200) / 100
+        self.kick()
+        return f"⚙️ 설정 ‘{name}’ 적용" if name else "⚙️ 설정 적용"
 
     async def op_beat_undo(self, c: Conn, d: dict) -> str:
         n = self._player(c).beat.undo()

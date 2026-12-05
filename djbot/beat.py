@@ -27,6 +27,7 @@ class Hit:
     pcm: np.ndarray       # float32 스테레오 인터리브
     take: int             # 몇 번째 녹음에서 들어왔는지 (되돌리기용)
     skip_pass: int = -1   # 이 바퀴에서는 건너뜀 (방금 라이브로 친 소리와 겹치지 않게)
+    src: dict | None = None   # 소리 출처 {"kit","i"} 또는 {"inst","notes","dur"} → 프리셋으로 저장할 때
 
 
 def _click(f: float, dur: float = 0.035, amp: float = 0.35) -> np.ndarray:
@@ -55,6 +56,8 @@ class BeatLooper:
         self.passes = 0          # 몇 바퀴 돌았는지
         self.take = 0
         self._voices: list[list] = []   # [pcm, 읽은 위치]
+        self.follow = False      # 노래 박자(비트 그리드)에 루프를 맞춰 따라가기
+        self.label = ""          # 지금 패턴 이름 (자동 비트 · 불러온 프리셋)
 
     # ---- 길이 ----
     @property
@@ -77,10 +80,10 @@ class BeatLooper:
                     # 마디 수를 늘리면 기존 패턴을 반복 복사, 줄이면 앞부분만 남김
                     if bars > self.bars:
                         k = bars // self.bars
-                        self.hits = [Hit((h.frac + i) / k, h.pcm, h.take) for i in range(k) for h in self.hits]
+                        self.hits = [Hit((h.frac + i) / k, h.pcm, h.take, src=h.src) for i in range(k) for h in self.hits]
                     else:
                         k = self.bars // bars
-                        self.hits = [Hit(h.frac * k, h.pcm, h.take) for h in self.hits if h.frac * k < 1.0]
+                        self.hits = [Hit(h.frac * k, h.pcm, h.take, src=h.src) for h in self.hits if h.frac * k < 1.0]
                     frac = (frac * self.bars / bars) % 1.0
                 self.bars = bars
             self.pos = int(frac * self.length) % self.length
@@ -118,15 +121,52 @@ class BeatLooper:
             self.hits = [h for h in self.hits if h.take != last]
             return before - len(self.hits)
 
+    def load(self, bpm: float, bars: int, hits: list[tuple[float, np.ndarray, dict]], label: str = "") -> None:
+        """패턴을 통째로 바꿔 끼우고 반복 재생 (자동 비트 · 프리셋 불러오기)."""
+        with self.lock:
+            self.bpm = float(min(200.0, max(50.0, bpm)))
+            self.bars = bars if bars in (1, 2, 4, 8) else 4
+            self.take += 1
+            self.hits = [Hit(f % 1.0, pcm, self.take, src=src) for f, pcm, src in hits[:MAX_EVENTS]]
+            self.recording = False
+            self.label = label
+            if not self.playing:
+                self.playing = True
+                self.pos = 0
+                self.passes = 0
+
+    def export(self) -> dict:
+        with self.lock:
+            return {"v": 1, "bpm": round(self.bpm, 2), "bars": self.bars, "quant": self.quant, "label": self.label,
+                    "hits": [{**h.src, "f": round(h.frac, 5)} for h in self.hits if h.src]}
+
+    def follow_to(self, frac: float, bpm: float, force: bool = False) -> bool:
+        """노래의 박자 위치(루프 안 0~1)와 BPM에 맞춤. 10ms 넘게 어긋났을 때만 옮김."""
+        with self.lock:
+            bpm = float(min(200.0, max(50.0, bpm)))
+            if abs(bpm - self.bpm) > 0.01:
+                self.bpm = bpm
+                force = True
+            L = self.length
+            want = int(frac * L) % L
+            d = (self.pos - want + L // 2) % L - L // 2
+            if force or abs(d) > int(0.010 * SR):
+                if want < self.pos and self.pos - want > L // 2:
+                    self.passes += 1
+                self.pos = want
+                return True
+            return False
+
     def clear(self) -> None:
         with self.lock:
+            self.label = ""
             self.hits.clear()
             self._voices.clear()
             self.recording = False
             self.playing = False
             self.pos = 0
 
-    def record_hit(self, pcm_bytes: bytes) -> bool:
+    def record_hit(self, pcm_bytes: bytes, src: dict | None = None) -> bool:
         """녹음 중이면 지금 친 패드를 패턴에 넣는다 (소리는 호출한 쪽에서 라이브로 이미 냄)."""
         with self.lock:
             if not self.recording or len(self.hits) >= MAX_EVENTS:
@@ -137,7 +177,7 @@ class BeatLooper:
             if self.quant:
                 steps = self.quant * self.bars
                 frac = (round(frac * steps) / steps) % 1.0
-            h = Hit(frac, np.frombuffer(pcm_bytes, np.int16).astype(np.float32), self.take)
+            h = Hit(frac, np.frombuffer(pcm_bytes, np.int16).astype(np.float32), self.take, src=src)
             if int(frac * L) >= self.pos:      # 이번 바퀴에서 아직 안 지나간 자리 → 이번엔 건너뜀
                 h.skip_pass = self.passes
             self.hits.append(h)
@@ -148,6 +188,7 @@ class BeatLooper:
             return {"rec": self.recording, "play": self.playing, "bpm": round(self.bpm, 1), "bars": self.bars,
                     "quant": self.quant, "comp": round(self.comp * 1000), "metro": self.metro,
                     "n": len(self.hits), "pos": self.pos / self.length, "len": self.length / SR,
+                    "follow": self.follow, "label": self.label,
                     "steps": [round(h.frac * self.bars * 16) % (self.bars * 16) for h in self.hits]}
 
     # ---- 오디오 스레드 ----

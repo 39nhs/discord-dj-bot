@@ -13,13 +13,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 import aiohttp
 import discord
 
 from . import deck
 from .audio import FRAME_SEC, Mixer, PCMStream
+from . import autobeat
 from .beat import BeatLooper
-from .instrument import Keyboard
+from .instrument import INSTRUMENTS, Keyboard
 from .effects import BUILTIN_SCENES, EffectState
 from .launchpad import BufferStream, PadBank
 from .sources import ResolveError, Resolver, Track
@@ -92,6 +95,9 @@ def _decode_analyze(ffmpeg: str, url: str, headers: dict | None) -> dict | None:
     return deck.full_analysis(np.frombuffer(r.stdout, dtype=np.float32))
 
 
+NEXT_MAX_AGE = 60.0   # 미리 열어 둔 다음 곡 스트림을 새로 여는 주기(초)
+
+
 class GuildPlayer:
     def __init__(self, manager: "PlayerManager", guild: discord.Guild) -> None:
         self.manager = manager
@@ -119,6 +125,8 @@ class GuildPlayer:
         self.beat = BeatLooper()
         self.mixer.beat = self.beat
         self.keys = Keyboard()   # 가상악기 (웹 건반 / MIDI 키보드)
+        self._src_cache: dict[str, bytes] = {}   # 비트 패턴 소리 (출처 → PCM)
+        self._follow_task: asyncio.Task | None = None
         self.last_pad = 0.0
         self.mixer.crossfade = float(self.store.setting(guild.id, "crossfade", self.cfg.default_crossfade))
         self.mixer.sfx_volume = float(self.store.setting(guild.id, "sfx_volume", 80)) / 100
@@ -133,6 +141,7 @@ class GuildPlayer:
         self._idle_task: asyncio.Task | None = None
         self._start_gen = 0
         self._next_gen = 0
+        self._next_task: asyncio.Task | None = None
 
         # ---- DJ 도구 ----
         self.sponsorblock: bool = bool(self.store.setting(guild.id, "sponsorblock", self.cfg.sponsorblock))
@@ -179,6 +188,8 @@ class GuildPlayer:
             self._ticker = asyncio.create_task(self._tick_loop())
         if self._dj_task is None or self._dj_task.done():
             self._dj_task = asyncio.create_task(self._dj_loop())
+        if self._next_task is None or self._next_task.done():
+            self._next_task = asyncio.create_task(self._keep_next_loop())
 
     def _ensure_playing(self) -> None:
         vc = self.vc
@@ -201,6 +212,8 @@ class GuildPlayer:
             self._ticker.cancel()
         if self._dj_task:
             self._dj_task.cancel()
+        if self._next_task:
+            self._next_task.cancel()
         self._cancel_idle()
         if self.vc:
             try:
@@ -306,10 +319,11 @@ class GuildPlayer:
             except Exception:
                 return
         exclude = {t.video_id for t in [*self.history, *self.queue, seed] if t and t.video_id}
-        rel = await self.resolver.related(seed, exclude, n=3)
+        rel = (await self.resolver.related(seed, exclude, n=3))[:1]   # 한 곡씩만 (사람이 넣은 곡이 뒤로 밀리지 않게)
         for t in rel:
             t.requester_id = None
-        if rel:
+            t.auto = True
+        if rel and not any(q.auto for q in self.queue):
             self.queue.extend(rel)
 
     def _invalidate_next(self) -> None:
@@ -329,6 +343,9 @@ class GuildPlayer:
             await self.refresh_panel()
         if t is None:
             return
+        n = self.mixer.next
+        if n is not None and n.track is t and not n.failed and time.time() - n.born < NEXT_MAX_AGE:
+            return   # 이미 열어 둔 스트림이 있음
         try:
             await self.resolver.ensure_stream(t)
         except Exception as e:
@@ -337,7 +354,53 @@ class GuildPlayer:
         await self._sb_segments(t)
         if gen != self._next_gen or cur is not self.current:
             return
-        self.mixer.set_next(self._make_stream(t, self._sb_start(t)))
+        self.mixer.set_next(self._make_stream(t, self._start_at(t)))
+
+    def _start_at(self, t: Track) -> float:
+        """곡 시작 위치: SponsorBlock 으로 건너뛸 인트로, 또는 곡 앞쪽 무음."""
+        return max(self._sb_start(t), t.trim_start)
+
+    async def _keep_next_loop(self) -> None:
+        """다음 곡을 늘 미리 열어 둔다 → 다음 곡 / 건너뛰기가 바로 나옴.
+        열어 둔 스트림은 오래 두면 유튜브 연결이 끊길 수 있어서 1분마다 새로 연다 (곡 끝 30초 전부터는 그대로)."""
+        while True:
+            await asyncio.sleep(3)
+            try:
+                await self._keep_next()
+            except Exception:
+                log.debug("다음 곡 미리 열기 실패", exc_info=True)
+
+    async def _keep_next(self) -> None:
+        cur, m = self.current, self.mixer
+        if cur is None or self.loading or m.side_playing() or m.pending is not None:
+            return
+        c = m.current
+        if c is None or c.track is not cur or c.frames_read < 100:
+            return   # 곡이 막 시작했으면 2초 뒤에
+        if self._peek_next() is None and self.autoplay and self.repeat != "queue":
+            await self._fill_autoplay()
+            if cur is not self.current:
+                return
+            asyncio.create_task(self.refresh_panel())
+        t = self._peek_next()
+        if t is None or t is cur:
+            return
+        if self.ab is not None:   # 구간 반복 중엔 소리를 계속 갈아 끼우니 주소만 받아 둠
+            await self._prefetch(t)
+            return
+        end = cur.trim_end or cur.duration
+        n = m.next
+        if n is not None and n.track is t and not n.failed:
+            if time.time() - n.born < NEXT_MAX_AGE or (end and end - c.position < 30):
+                return
+            m.clear_next()
+        if not t.is_live and track_key(t) not in self.manager.ana_cache:
+            await self.full_analyze(t)   # 앞뒤 무음 · BPM 미리 (캐시) → 시작 위치가 정해진 뒤에 스트림을 연다
+            if cur is not self.current:
+                return
+        await self._prepare_next()
+        if len(self.queue) > 1 and self.queue[1] is not t:
+            await self._prefetch(self.queue[1])
 
     def _make_stream(self, track: Track, seek: float = 0.0) -> PCMStream:
         return PCMStream(
@@ -346,7 +409,8 @@ class GuildPlayer:
             tempo=self.effects.tempo(), track=track,
         )
 
-    async def _start(self, track: Track, *, seek: float = 0.0, fade: float = 0.0, align: bool = False) -> bool:
+    async def _start(self, track: Track, *, seek: float = 0.0, fade: float = 0.0, align: bool = False,
+                     stream: PCMStream | None = None) -> bool:
         self._start_gen += 1
         gen = self._start_gen
         self.current = track
@@ -354,6 +418,12 @@ class GuildPlayer:
         self._invalidate_next()
         self._cancel_idle()
         asyncio.create_task(self.refresh_panel(force=True, announce=True))
+        if stream is not None:   # 미리 열어 둔 스트림 → 바로
+            self.loading = False
+            self.mixer.swap(stream, fade, False)
+            self._ensure_playing()
+            asyncio.create_task(self.full_analyze(track))
+            return True
         # SponsorBlock 조회는 스트림 주소 얻기와 동시에 (예전엔 차례로 해서 최대 2초 더 늦었음)
         sb = asyncio.create_task(self._sb_segments(track)) if seek == 0 and self.sponsorblock and track.video_id else None
         try:
@@ -385,6 +455,8 @@ class GuildPlayer:
             if gen != self._start_gen:
                 return True
             seek = self._sb_start(track)
+        if seek == 0 and track.trim_start:
+            seek = track.trim_start
         stream_url = track.stream_url
         if not stream_url:
             await self.notify(f"⚠️ **{track.display}** 을(를) 재생할 수 없어요: 스트림 주소가 사라졌어요.")
@@ -405,7 +477,7 @@ class GuildPlayer:
             if t is None:
                 self._go_idle()
                 return
-            if await self._start(t, fade=fade):
+            if await self._start(t, fade=fade, stream=self.mixer.take_next(t)):
                 return
             skip = True
         self._go_idle()
@@ -436,6 +508,9 @@ class GuildPlayer:
     # ------------------------------------------------------------------ 공개 조작
     async def enqueue(self, tracks: list[Track], *, front: bool = False) -> int:
         """대기열에 추가하고, 아무것도 안 나오고 있으면 바로 재생. 대기열 위치(1-based) 반환."""
+        before = self._peek_next() if self.current is not None else None
+        if any(not t.auto for t in tracks) and any(q.auto for q in self.queue):
+            self.queue = [q for q in self.queue if not q.auto]   # 자동재생이 골라 둔 곡은 빼고 (다음에 새로 고름)
         if front:
             self.queue[0:0] = tracks
             pos = 1
@@ -446,7 +521,8 @@ class GuildPlayer:
             await self.play_next()
             pos = 0
         else:
-            self._invalidate_next()
+            if self._peek_next() is not before:
+                self._invalidate_next()   # 다음 곡이 바뀐 경우만 (끝에 추가하면 미리 열어 둔 다음 곡은 그대로)
             if self.queue:   # 다음 곡 주소를 미리 받아 둠 → 건너뛰기/다음 곡이 바로 시작
                 asyncio.create_task(self._prefetch(self.queue[0]))
             await self.refresh_panel()
@@ -460,7 +536,7 @@ class GuildPlayer:
             pass
 
     def _skip_fade(self) -> float:
-        return min(self.crossfade, 3.0) if self.crossfade > 0 else 0.3
+        return min(self.crossfade, 1.0) if self.crossfade > 0 else 0.15
 
     async def skip(self) -> None:
         if self.vc and self.vc.is_paused():
@@ -517,13 +593,20 @@ class GuildPlayer:
         self._ensure_playing()
 
     # ---- 구간 반복 (A-B) ----
-    def set_ab(self, a: float | None, b: float | None) -> tuple[float, float] | None:
+    def set_ab(self, a: float | None, b: float | None, snap: bool = False) -> tuple[float, float] | None:
         cur = self.current
         if cur is None or cur.is_live or a is None or b is None:
             self.ab = None
             return None
         dur = cur.duration or 1e9
         a, b = max(0.0, min(a, b)), min(max(a, b), dur - 0.05)
+        g = self.song_grid() if snap else None
+        if g is not None:   # 박자에 딱 맞게: 시작점은 가장 가까운 박, 길이는 박 단위로
+            per = 60.0 / g[0]
+            a2 = g[1] + round((a - g[1]) / per) * per
+            nb = max(1, round((b - a2) / per))
+            if a2 >= 0 and a2 + nb * per <= dur - 0.05:
+                a, b = a2, a2 + nb * per
         if b - a < 0.5:
             raise ValueError("구간이 너무 짧아요 (0.5초 이상).")
         self.ab = (a, b)
@@ -1005,7 +1088,10 @@ class GuildPlayer:
         k = track_key(t)
         mgr = self.manager
         if k in mgr.ana_cache:
-            return mgr.ana_cache[k]
+            res = mgr.ana_cache[k]
+            t.trim_start = float(res.get("lead") or 0.0)
+            t.trim_end = res.get("end")
+            return res
         if t.is_live or (t.duration and t.duration > 20 * 60) or k in mgr.ana_busy:
             return None
         mgr.ana_busy.add(k)
@@ -1019,6 +1105,8 @@ class GuildPlayer:
         finally:
             mgr.ana_busy.discard(k)
         if res:
+            t.trim_start = float(res.get("lead") or 0.0)
+            t.trim_end = res.get("end")
             mgr.ana_cache[k] = res
             while len(mgr.ana_cache) > 40:
                 mgr.ana_cache.pop(next(iter(mgr.ana_cache)))
@@ -1277,7 +1365,7 @@ class GuildPlayer:
             old.close()
         self.mixer.play_sfx(BufferStream(data))
         self.mixer.keep_awake(90)
-        self.beat.record_hit(data)
+        self.beat.record_hit(data, {"kit": kit, "i": idx})
         self.last_pad = time.time()
         self._ensure_playing()
 
@@ -1306,6 +1394,137 @@ class GuildPlayer:
 
     def beat_state(self) -> dict:
         return self.beat.state()
+
+    # ---- 비트: 노래 박자 따라가기 · 자동 비트 · 프리셋 ----
+    def song_grid(self) -> tuple[float, float] | None:
+        """지금 곡의 (원곡 BPM, 첫 박 위치 초). 분석 전이면 None."""
+        t = self.current
+        if t is None or t.is_live:
+            return None
+        fa = self.manager.ana_cache.get(track_key(t))
+        if not fa or not fa.get("bpm") or fa.get("offset") is None:
+            return None
+        return float(fa["bpm"]), float(fa["offset"])
+
+    def beat_sync(self, force: bool = False) -> bool:
+        """비트 루프를 노래의 박자 위치에 맞춤 (믹서와 같은 잠금 안에서 → 프레임 단위로 정확)."""
+        g = self.song_grid()
+        if g is None:
+            return False
+        base, off = g
+        m = self.mixer
+        with m.lock:
+            c = m.current
+            if c is None or c.track is not self.current or m.pending is not None:
+                return False
+            if m.looper.active and not m.looper.slip:
+                return False
+            speed = c.tempo * m.chs[m.main].rate
+            nb = self.beat.bars * 4
+            beats = (c.position - off) * base / 60.0
+            self.beat.follow_to((beats % nb) / nb, base * speed, force)
+        return True
+
+    def set_beat_follow(self, on: bool) -> bool:
+        self.beat.follow = on
+        if on:
+            self.beat_sync(force=True)
+            if self._follow_task is None or self._follow_task.done():
+                self._follow_task = asyncio.create_task(self._follow_loop())
+        return on
+
+    async def _follow_loop(self) -> None:
+        while self.beat.follow:
+            await asyncio.sleep(0.25)
+            if self.beat.playing:
+                try:
+                    self.beat_sync()
+                except Exception:
+                    log.debug("비트 맞추기 실패", exc_info=True)
+        self._follow_task = None
+
+    def _valid_src(self, src: dict) -> dict:
+        if not isinstance(src, dict):
+            raise ValueError("패턴 형식이 이상해요.")
+        g = float(src.get("g", 1.0))
+        g = min(2.0, max(0.0, g))
+        if "kit" in src:
+            kit, i = str(src["kit"]), int(src["i"])
+            if not (0 <= i < 64):
+                raise ValueError("패드 번호가 이상해요.")
+            return {"kit": kit, "i": i, "g": g}
+        inst = str(src.get("inst", ""))
+        if inst not in INSTRUMENTS:
+            raise ValueError(f"모르는 악기예요: {inst[:20]}")
+        notes = [int(n) for n in list(src.get("notes") or [])[:8] if 0 <= int(n) <= 127]
+        if not notes:
+            raise ValueError("음이 없어요.")
+        dur = min(8.0, max(0.05, float(src.get("dur", 0.5))))
+        return {"inst": inst, "notes": notes, "dur": round(dur, 3), "g": g}
+
+    async def render_src(self, src: dict) -> np.ndarray:
+        key = json.dumps({k: v for k, v in src.items() if k != "g"}, sort_keys=True)
+        data = self._src_cache.get(key)
+        if data is None:
+            if "kit" in src:
+                bank: PadBank = self.manager.pads
+                data = bank.cached(src["kit"], src["i"])
+                if data is None:
+                    data = await self.loop.run_in_executor(bank.pool, bank.render, src["kit"], src["i"])
+            else:
+                data = await self.loop.run_in_executor(
+                    None, Keyboard().render_chord, src["inst"], src["notes"], src["dur"])
+            self._src_cache[key] = data
+            while len(self._src_cache) > 300:
+                self._src_cache.pop(next(iter(self._src_cache)))
+        pcm = np.frombuffer(data, np.int16).astype(np.float32)
+        g = src.get("g", 1.0)
+        return pcm * g if g != 1.0 else pcm
+
+    async def beat_load(self, data: dict, label: str = "") -> int:
+        """저장해 둔 비트 패턴 불러오기 → 바로 반복 재생."""
+        hits_in = list(data.get("hits") or [])[:512]
+        if not hits_in:
+            raise ValueError("빈 패턴이에요.")
+        bars = int(data.get("bars", 4))
+        bpm = float(data.get("bpm", self.beat.bpm))
+        hits = []
+        for h in hits_in:
+            src = self._valid_src(h)
+            f = float(h.get("f", 0.0)) % 1.0
+            hits.append((f, await self.render_src(src), src))
+        self.beat.load(bpm, bars, hits, label or str(data.get("label", ""))[:40])
+        if self.beat.follow:
+            self.beat_sync(force=True)
+        self.mixer.keep_awake(90)
+        self._ensure_playing()
+        return len(hits)
+
+    async def beat_auto(self, style: str = "auto", *, drums: bool = True, bass: bool = True,
+                        chords: bool = True, bars: int = 4) -> str:
+        t = self.current
+        if t is None:
+            raise ValueError("노래가 나오고 있을 때 쓸 수 있어요.")
+        if t.is_live:
+            raise ValueError("라이브 방송은 박자를 분석할 수 없어요.")
+        if not (drums or bass or chords):
+            raise ValueError("드럼 · 베이스 · 코드 중 하나는 켜 주세요.")
+        fa = await self.full_analyze(t)
+        if t is not self.current:
+            raise ValueError("곡이 바뀌었어요. 다시 눌러 주세요.")
+        if not fa or not fa.get("bpm"):
+            raise ValueError("이 곡은 박자를 찾지 못했어요.")
+        bpm = self.deck_bpm()[0] or fa["bpm"]
+        st = autobeat.pick_style(style, bpm)
+        pat = autobeat.make_pattern(st, fa.get("key"), bpm, bars, drums, bass, chords)
+        n = bars * 16
+        hits = [(step / n, await self.render_src(src), src) for step, src in pat]
+        label = f"자동 · {autobeat.STYLES[st].split(' ')[0]} · {fa.get('key') or '?'}"
+        self.beat.load(bpm, bars, hits, label)
+        self.set_beat_follow(True)
+        self.mixer.keep_awake(90)
+        self._ensure_playing()
+        return f"🤖 자동 비트: {autobeat.STYLES[st]} · {bpm:g} BPM · 키 {fa.get('key') or '모름'} — 노래 박자에 맞춰 돌아요"
 
     def set_sfx_volume(self, vol: int) -> int:
         vol = max(0, min(200, int(vol)))

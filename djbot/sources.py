@@ -35,6 +35,9 @@ class Track:
     stream_url: str | None = None
     headers: dict[str, str] | None = None
     resolved_at: float = 0.0
+    auto: bool = False              # 자동재생이 골라 넣은 곡 (사람이 곡을 넣으면 그 앞에 끼어듦)
+    trim_start: float = 0.0         # 곡 앞쪽 무음 (분석 후 채움) → 다음 곡으로 넘어갈 때 건너뜀
+    trim_end: float | None = None   # 곡 뒤쪽 무음이 시작되는 위치 → 여기서 바로 다음 곡
 
     def copy(self) -> "Track":
         return replace(self)

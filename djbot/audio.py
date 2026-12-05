@@ -52,6 +52,7 @@ class PCMStream:
         max_frames: int = 750,  # 15초 분량까지 미리 버퍼링
     ) -> None:
         self.track = track
+        self.born = time.time()
         self.start_pos = seek
         self.tempo = tempo
         self.frames_read = 0
@@ -372,6 +373,16 @@ class Mixer(discord.AudioSource):
         with self.lock:
             self._drop_next()
 
+    def take_next(self, track) -> PCMStream | None:
+        """미리 열어 둔 다음 곡 스트림을 꺼냄 (건너뛰기 → 다시 받을 필요 없이 바로 재생)."""
+        with self.lock:
+            n = self.next
+            if n is None or n.track is not track or n.failed or (n.finished and n.frames_produced == 0):
+                return None
+            self.next = None
+            self._prep_fired = False
+            return n
+
     def stop(self, fade_sec: float = 0.4) -> None:
         with self.lock:
             if self.pending:
@@ -619,10 +630,13 @@ class Mixer(discord.AudioSource):
             return
         if self.side_playing() or self.chs[self.main].paused:
             return  # 두 데크로 직접 믹스하는 중엔 자동 전환 안 함
-        dur = getattr(c.track, "duration", None)
+        dur = getattr(c.track, "trim_end", None) or getattr(c.track, "duration", None)
         if not dur:
             return
         remaining = (dur - c.position) / max(c.tempo * self.chs[self.main].rate, 0.01)
+        if getattr(c.track, "trim_end", None) and remaining <= 0 and self.crossfade <= 0:
+            self._current_finished()   # 곡 뒤쪽 무음은 건너뛰고 바로 다음 곡
+            return
         if not self._prep_fired and remaining <= self.crossfade + self.PREPARE_LEAD:
             self._prep_fired = True
             self.emit("prepare_next", c.track)

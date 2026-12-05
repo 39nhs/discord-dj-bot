@@ -710,3 +710,30 @@ input.vfader::-webkit-slider-thumb { width: 26px; height: 14px; margin: 0 0 0 -1
 .tag.rep.rec { background: rgb(255 59 92 / .18); border-color: rgb(255 59 92 / .8); }
 @keyframes reppulse { 50% { box-shadow: 0 0 0 3px rgb(46 230 107 / .18); } }
 @media (prefers-reduced-motion: reduce) { .tag.rep { animation: none; } }
+
+/* 구간 반복 손잡이 */
+.progress .abh { position: absolute; top: -8px; width: 16px; height: 20px; margin-left: -8px; background: #2ee66b; color: #04210f;
+  font: 800 10px/20px system-ui, sans-serif; text-align: center; border-radius: 4px; cursor: ew-resize; z-index: 3; touch-action: none;
+  box-shadow: 0 1px 4px rgb(0 0 0 / .4); }
+.progress .abh.next { outline: 2px solid #fff; }
+.progress .abh[hidden] { display: none; }
+#abBtn.on { background: rgb(46 230 107 / .2); border-color: #2ee66b; }
+
+/* 자동 비트 줄 */
+.bb-auto { margin-top: 6px; }
+#bbFollow.on { background: rgb(46 230 107 / .2); border-color: #2ee66b; }
+.bb-sel { max-width: 170px; padding: 5px 8px; border-radius: 8px; background: var(--panel, #1a1a24); color: inherit; border: 1px solid rgb(255 255 255 / .18); }
+.bb-label { font-size: 12.5px; opacity: .85; }
+
+/* 내 프리셋 (이 컴퓨터) */
+.my-presets { display: grid; gap: 10px; margin-bottom: 10px; }
+.my-presets[hidden] { display: none; }
+.mp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.mp-head small, .mp-empty { opacity: .65; font-size: 12px; }
+.mp-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.mp-item { display: inline-flex; border-radius: 10px; overflow: hidden; border: 1px solid hsl(var(--h) 80% 60% / .6); background: hsl(var(--h) 70% 50% / .16); }
+.mp-item button { background: none; border: 0; color: inherit; padding: 7px 10px; cursor: pointer; font: inherit; }
+.mp-item button:hover { background: hsl(var(--h) 70% 55% / .25); }
+.mp-item .x { padding: 7px 8px; opacity: .6; border-left: 1px solid hsl(var(--h) 80% 60% / .35); }
+.mp-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.qauto { font-style: normal; font-size: 11px; padding: 0 5px; border-radius: 6px; background: rgb(120 160 255 / .2); }
