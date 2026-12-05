@@ -528,7 +528,7 @@ class WebServer:
                 "sfx": [{"key": k, "label": v} for k, v in sfx.items()], "holding": [],
                 "dj": {"bpm": None, "key": None, "camelot": None, "analyzing": False, "filter": 0.0,
                        "iso": [1.0, 1.0, 1.0], "kill": [False] * 3, "loop": {"on": False, "beats": None, "slip": False},
-                       "cues": [None] * 4, "rec": {"on": False, "sec": 0, "file": None},
+                       "cues": [None] * 8, "rec": {"on": False, "sec": 0, "file": None},
                        "sponsorblock": bool(store.setting(g.id, "sponsorblock", r.cfg.sponsorblock)),
                        "playlists": [{"name": k, "count": len(v)} for k, v in sorted(store.playlists(g.id).items())]},
             }
@@ -1110,7 +1110,7 @@ class WebServer:
         p = await self._ensure_voice(c)
         b = p.beat
         if not b.hits and not b.recording and not b.playing:
-            bpm, _src = p.dj_bpm()
+            bpm, _src = p.deck_base_bpm()
             if bpm and d.get("follow", True):
                 b.set_tempo(bpm=bpm)          # 노래가 나오고 있으면 그 BPM으로
         on = b.toggle_record()
@@ -1238,7 +1238,7 @@ class WebServer:
         if "bpm" in d:
             b.set_tempo(bpm=self._num(d, "bpm", 50, 200))
         if d.get("song_bpm"):
-            bpm, _src = p.dj_bpm()
+            bpm, _src = p.deck_base_bpm()
             if not bpm:
                 raise OpError("지금 노래의 BPM을 아직 몰라요.")
             b.set_tempo(bpm=bpm)

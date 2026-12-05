@@ -95,6 +95,7 @@ def _decode_analyze(ffmpeg: str, url: str, headers: dict | None) -> dict | None:
     return deck.full_analysis(np.frombuffer(r.stdout, dtype=np.float32))
 
 
+NCUES = 8             # 핫큐 칸 수
 NEXT_MAX_AGE = 60.0   # 미리 열어 둔 다음 곡 스트림을 새로 여는 주기(초)
 
 
@@ -910,9 +911,9 @@ class GuildPlayer:
     def cues(self, side: int | None = None) -> list[float | None]:
         t = self.deck_track(side)
         if t is None:
-            return [None] * 4
+            return [None] * NCUES
         c = self._cue_store().get(track_key(t))
-        return list(c) + [None] * (4 - len(c)) if c else [None] * 4
+        return (list(c) + [None] * NCUES)[:NCUES] if c else [None] * NCUES
 
     def _save_cues(self, t: Track, cues: list[float | None]) -> None:
         all_c = dict(self._cue_store())
@@ -927,8 +928,8 @@ class GuildPlayer:
     async def cue(self, i: int, side: int | None = None) -> str:
         side = self._side(side)
         t = self.deck_track(side)
-        if not 0 <= i < 4:
-            raise ValueError("핫큐는 1~4번이에요.")
+        if not 0 <= i < NCUES:
+            raise ValueError(f"핫큐는 1~{NCUES}번이에요.")
         if t is None:
             raise ValueError("재생 중인 곡이 없어요.")
         if t.is_live:
@@ -943,7 +944,7 @@ class GuildPlayer:
 
     def cue_clear(self, i: int, side: int | None = None) -> None:
         t = self.deck_track(side)
-        if t is None or not 0 <= i < 4:
+        if t is None or not 0 <= i < NCUES:
             return
         cues = self.cues(side)
         cues[i] = None
@@ -1494,10 +1495,10 @@ class GuildPlayer:
             if g is None:
                 return False
             base, off = g
-            speed = c.tempo * m.chs[m.main].rate
             nb = self.beat.bars * 4
             beats = (c.position - off) * base / 60.0
-            self.beat.follow_to((beats % nb) / nb, base * speed, force)
+            self.beat.set_speed(c.tempo * m.chs[m.main].rate)
+            self.beat.follow_to((beats % nb) / nb, base, force)   # 속도 배율은 루프가 따로 곱함
         return True
 
     def set_beat_follow(self, on: bool) -> bool:
@@ -1615,8 +1616,8 @@ class GuildPlayer:
             raise ValueError("곡이 바뀌었어요. 다시 눌러 주세요.")
         if not fa or not fa.get("bpm"):
             raise ValueError("이 곡은 박자를 찾지 못했어요.")
-        bpm = self.deck_bpm()[0] or fa["bpm"]
-        st = autobeat.pick_style(style, bpm)
+        bpm = self.deck_base_bpm()[0] or fa["bpm"]   # 원곡 BPM (속도 이펙트는 루프가 따로 따라감)
+        st = autobeat.pick_style(style, bpm * self.beat.speed)
         pat = autobeat.make_pattern(st, fa.get("key"), bpm, bars, drums, bass, chords)
         n = bars * 16
         hits = [(step / n, await self.render_src(src), src) for step, src in pat]

@@ -541,7 +541,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
 .lsz { display: inline-flex; gap: 4px; margin-left: auto; }
 .lsz .btn { padding: 3px 8px; font-size: 12px; font-weight: 800; }
 .hcs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-.hc { --h: 200; padding: 11px 2px; font-weight: 900; touch-action: manipulation; }
+.hc { --h: 200; padding: 8px 2px; font-weight: 900; touch-action: manipulation; }
 .hc.set { background: hsl(var(--h) 85% 55% / .85); border-color: transparent; color: #000; }
 .lbs { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
 .lbs .btn, .jps .btn { padding: 8px 0; font-weight: 800; font-size: 12px; touch-action: none; user-select: none; font-variant-numeric: tabular-nums; }
@@ -775,3 +775,6 @@ input.vfader::-webkit-slider-thumb { width: 26px; height: 14px; margin: 0 0 0 -1
 /* 대기열이 비었을 때 다음에 나올 자동재생 곡 (번호 없이, 흐리게) */
 .qlist li.auto-next { counter-increment: none; opacity: .75; border-style: dashed; }
 .qlist li.auto-next::before { content: "🤖"; font-size: 12px; }
+
+.bb-speed { color: var(--accent); font-weight: 700; }
+.bb-speed:empty { display: none; }

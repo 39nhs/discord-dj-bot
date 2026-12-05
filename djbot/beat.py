@@ -59,11 +59,24 @@ class BeatLooper:
         self.follow = False      # 노래 박자(비트 그리드)에 루프를 맞춰 따라가기
         self.label = ""          # 지금 패턴 이름 (자동 비트 · 불러온 프리셋)
         self.rev = 0             # 패턴이 바뀔 때마다 +1 → 웹의 비트 찍기 화면이 새 패턴을 받아 감
+        # 노래 재생 속도 배율 (나이트코어 · 속도 설정 · 피치 페이더). bpm 은 1배속 기준이고 실제로는 bpm × speed 로 돎
+        self.speed = 1.0
 
     # ---- 길이 ----
     @property
     def length(self) -> int:
-        return max(FRAME_SAMPLES, int(round(self.bars * 4 * 60.0 / self.bpm * SR)))
+        return max(FRAME_SAMPLES, int(round(self.bars * 4 * 60.0 / (self.bpm * self.speed) * SR)))
+
+    def set_speed(self, s: float) -> None:
+        """노래 속도가 바뀌면 루프도 같은 배율로 (루프 안 위치는 그대로). 믹서가 20ms마다 부름."""
+        s = float(min(4.0, max(0.25, s)))
+        if abs(s - self.speed) < 1e-4:
+            return
+        with self.lock:
+            old = self.length
+            frac = self.pos / old if old else 0.0
+            self.speed = s
+            self.pos = int(frac * self.length) % self.length
 
     @property
     def active(self) -> bool:
@@ -145,7 +158,7 @@ class BeatLooper:
                     "hits": [{**h.src, "f": round(h.frac, 5)} for h in self.hits if h.src]}
 
     def follow_to(self, frac: float, bpm: float, force: bool = False) -> bool:
-        """노래의 박자 위치(루프 안 0~1)와 BPM에 맞춤. 10ms 넘게 어긋났을 때만 옮김."""
+        """노래의 박자 위치(루프 안 0~1)와 원곡 BPM에 맞춤 (속도 배율은 speed 로 따로). 10ms 넘게 어긋났을 때만 옮김."""
         with self.lock:
             bpm = float(min(200.0, max(50.0, bpm)))
             if abs(bpm - self.bpm) > 0.01:
@@ -192,6 +205,7 @@ class BeatLooper:
     def state(self) -> dict:
         with self.lock:
             return {"rec": self.recording, "play": self.playing, "bpm": round(self.bpm, 1), "bars": self.bars,
+                    "speed": round(self.speed, 3),
                     "quant": self.quant, "comp": round(self.comp * 1000), "metro": self.metro,
                     "n": len(self.hits), "pos": self.pos / self.length, "len": self.length / SR,
                     "follow": self.follow, "label": self.label, "rev": self.rev,

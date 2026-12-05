@@ -433,6 +433,8 @@
     $("#bbLabel").textContent = b.label ? "🎼 " + b.label : "";
     const bpmIn = $("#bbBpm");
     if (document.activeElement !== bpmIn) bpmIn.value = b.bpm;
+    const sp = b.speed || 1;
+    $("#bbSpeed").textContent = Math.abs(sp - 1) > 0.004 ? `× ${sp.toFixed(2)} = ${Math.round(b.bpm * sp)} BPM (노래 속도)` : "";
     $$("#bbBars button").forEach((x) => x.classList.toggle("on", +x.dataset.v === b.bars));
     $$("#bbQuant button").forEach((x) => x.classList.toggle("on", +x.dataset.v === b.quant));
     $("#bbMetro").checked = b.metro;
@@ -1221,7 +1223,7 @@
   // ------------------------------------------------------------------ DJ 테이블 (데크 A / B + 믹서)
   const AB = "AB";
   const BEAT_LABEL = { 0.125: "1/8", 0.25: "1/4", 0.5: "1/2", 1: "1", 2: "2", 4: "4", 8: "8", 16: "16" };
-  const CUE_HUES = [0, 120, 210, 45];
+  const CUE_HUES = [0, 120, 210, 45, 290, 170, 25, 330];
   let DJ = null, djAt = 0;                       // 마지막 DJ 상태와 받은 시각 (위치 보간용)
   const waves = new Map(), waveReq = new Set();  // 곡 키 → 파형
   let waveZoom = Math.min(24, Math.max(3, +store.get("waveZoom", "8")));   // 스크롤 파형에 보이는 초
@@ -1271,7 +1273,7 @@
   function vfaderDbl(el) { el.addEventListener("dblclick", () => { el.value = el.dataset.def; el.dispatchEvent(new Event("input")); el.dispatchEvent(new Event("change")); }); }
 
   function deckHTML(i) {
-    const hc = [0, 1, 2, 3].map((j) => `<button type="button" class="btn hc" data-hc="${j}" style="--h:${CUE_HUES[j]}">${j + 1}</button>`).join("");
+    const hc = [0, 1, 2, 3, 4, 5, 6, 7].map((j) => `<button type="button" class="btn hc" data-hc="${j}" style="--h:${CUE_HUES[j]}">${j + 1}</button>`).join("");
     const lb = (catalog.loop_beats || []).map((b) => `<button type="button" class="btn" data-lb="${b}">${BEAT_LABEL[b] || b}</button>`).join("");
     const jp = [-16, -4, -1, 1, 4, 16].map((n) => `<button type="button" class="btn" data-jump="${n}" title="${Math.abs(n)}박 ${n < 0 ? "뒤로" : "앞으로"}">${n < 0 ? "◀" + -n : n + "▶"}</button>`).join("");
     return `<section class="dk empty" id="dk${i}" data-deck="${i}">
@@ -1816,7 +1818,7 @@
       ["LOW", "MID", "HIGH"].forEach((n, b) => add(p + "iso" + b, `${AB[i]} EQ ${n}`, g, "knob"));
       ["LOW", "MID", "HIGH"].forEach((n, b) => add(p + "kill:" + b, `${AB[i]} KILL ${n}`, g));
       add(p + "hp", `${AB[i]} 헤드폰 CUE 🎧`, g);
-      [0, 1, 2, 3].forEach((j) => add(p + "hc:" + j, `${AB[i]} 핫큐 ${j + 1}`, g));
+      [0, 1, 2, 3, 4, 5, 6, 7].forEach((j) => add(p + "hc:" + j, `${AB[i]} 핫큐 ${j + 1}`, g));
       (catalog.loop_beats || []).forEach((b) => add(p + "loop:" + b, `${AB[i]} 루프 ${BEAT_LABEL[b] || b}박`, g));
       add(p + "loff", `${AB[i]} 루프 끄기`, g); add(p + "lhalf", `${AB[i]} 루프 ½`, g); add(p + "ldouble", `${AB[i]} 루프 ×2`, g);
       add(p + "lmode", `${AB[i]} 루프 ↔ 롤`, g);

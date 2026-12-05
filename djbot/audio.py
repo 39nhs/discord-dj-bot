@@ -763,6 +763,9 @@ class Mixer(discord.AudioSource):
 
         bl = self.beat
         if bl is not None and bl.active:
+            c = self.current
+            if c is not None:   # 비트 루프도 노래와 같은 속도로 (나이트코어 · 속도 설정 · 피치 페이더)
+                bl.set_speed(c.tempo * self.chs[self.main].rate)
             f = bl.frame()
             if f is not None:
                 out += f * self.sfx_volume
