@@ -270,6 +270,8 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border-radius
 [data-theme="mono"] .pad { border-color: var(--text); box-shadow: none; }
 [data-theme="mono"] .pad.on { background: #121212; color: #fff; box-shadow: none; }
 .kitbar { display: flex; gap: 6px; flex-wrap: wrap; margin: -4px 0 12px; }
+/* display: flex / grid 가 hidden 속성을 덮어써서 탭을 옮겨도 안 사라지던 문제 → hidden 이면 무조건 숨김 */
+[hidden] { display: none !important; }
 .beatbar { margin: -4px 0 12px; padding: 8px 10px; border-radius: var(--ctl-radius); background: var(--panel-2); border: 1px solid var(--line); }
 .beatbar[hidden] { display: none; }
 .bb-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
