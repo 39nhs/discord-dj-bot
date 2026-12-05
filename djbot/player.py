@@ -292,8 +292,7 @@ class GuildPlayer:
 
     async def _on_pending_failed(self, track: Track | None, err: str, pos: float = 0.0) -> None:
         if track is not None:
-            track.stream_url = None
-            track.resolved_at = 0.0
+            track.resolved_at = 0.0   # 다음에 쓸 때 새 주소를 받게 (주소를 비우지는 않음 → 곡 시작 중인 쪽이 안 멈춤)
         if track is None or track is not self.current:
             return
         if await self._recover(track, err, pos):
@@ -308,12 +307,11 @@ class GuildPlayer:
             await self.play_next(skip=True)
 
     async def _recover(self, track: Track, err: str, pos: float) -> bool:
-        """유튜브가 스트림 주소를 거부(403)하거나 연결이 끊기면, 주소를 새로(처음엔 다른 방식으로) 받아
+        """유튜브가 스트림 주소를 거부(403)하거나 연결이 끊기면, 주소를 새로 받아
         그 자리부터 다시 튼다. 곡마다 두 번까지 → 그래도 안 되면 다음 곡."""
         if track.fails >= 2 or track is not self.current:
             return False
         track.fails += 1
-        track.stream_url = None
         track.resolved_at = 0.0
         pos = 0.0 if track.is_live else max(0.0, pos)
         log.info("스트림 거부/끊김 → 주소 새로 받아 %.0f초부터 다시 (%d번째): %s · %s",
@@ -1161,10 +1159,9 @@ class GuildPlayer:
                 except Exception as e:
                     msg = str(e)
                     if attempt == 0 and ("403" in msg or "Forbidden" in msg):
-                        # 이 주소는 유튜브가 거부함 → 재생에도 못 쓰니 버리고 다른 방식으로 새 주소
+                        # 이 주소는 유튜브가 거부함 → 새 주소로 바꿔 다시 (주소를 비워 두지는 않음:
+                        # 그 사이 곡을 시작하는 쪽이 빈 주소를 보면 곡이 멈춘 것처럼 됨)
                         log.info("곡 분석: 스트림 주소 거부(403) → 새 주소로 다시: %s", t.title[:40])
-                        t.stream_url = None
-                        t.resolved_at = 0.0
                         continue
                     log.info("곡 분석 실패 (%s): %s", t.title[:40], msg[-160:])
                     res = None

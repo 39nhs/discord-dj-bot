@@ -379,6 +379,10 @@ class Mixer(discord.AudioSource):
             n = self.next
             if n is None or n.track is not track or n.failed or (n.finished and n.frames_produced == 0):
                 return None
+            if n.frames_produced == 0:
+                # 아직 소리가 한 번도 안 나온 스트림(열리는 중 · 유튜브가 거부했는데 아직 안 끝남)은 쓰지 않음
+                # → 새로 열어서 시작 (그대로 쓰면 곡이 0초에서 멈춘 채 재생바가 안 움직일 수 있음)
+                return None
             self.next = None
             self._prep_fired = False
             return n

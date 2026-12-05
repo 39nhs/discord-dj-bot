@@ -17,7 +17,6 @@ import yt_dlp
 log = logging.getLogger(__name__)
 
 STREAM_TTL = 3 * 3600  # 유튜브 스트림 URL은 몇 시간 뒤 만료되므로 재해석
-HEDGE_AFTER = 2.5   # 이 시간 안에 스트림 주소가 안 나오면 예비 방식도 같이 시도
 WARM_URL ="https://www.youtube.com/watch?v=jNQXAC9IVRw"   # 미리 준비용 (19초짜리 첫 유튜브 영상)
 
 
@@ -90,10 +89,13 @@ class Resolver:
         if cfg.cookies_file:
             base["cookiefile"] = cfg.cookies_file
         self._flat_opts = {**base, "extract_flat": "in_playlist", "playlistend": cfg.max_playlist}
-        self._full_opts = {**base, "format": "bestaudio[acodec=opus]/bestaudio/best", "noplaylist": True}
-        # 기본 클라이언트가 막혔을 때 쓰는 예비 클라이언트 (음질은 조금 낮을 수 있음)
+        # 유튜브 클라이언트는 visionos 로 고정. deno 가 있으면 yt-dlp 기본값이 TV 클라이언트를 고르는데,
+        # 그 주소는 파이에서 거의 다 거부(403)됐음 (android_vr 도 403). visionos 는 시험한 곡 모두 정상.
+        self._full_opts = {**base, "format": "bestaudio[acodec=opus]/bestaudio/best", "noplaylist": True,
+                           "extractor_args": {"youtube": {"player_client": ["visionos"]}}}
+        # visionos 로 주소를 아예 못 얻을 때만 (나이 제한 등) yt-dlp 기본 방식으로
         self._fallback_opts = {**self._full_opts, "format": "bestaudio/best",
-                               "extractor_args": {"youtube": {"player_client": ["android_vr", "default"]}}}
+                               "extractor_args": {"youtube": {"player_client": ["default"]}}}
         self.spotify = SpotifyResolver(cfg)
 
     async def _run(self, fn, *args):
@@ -162,7 +164,7 @@ class Resolver:
 
     async def ensure_stream(self, track: Track, alt: bool = False) -> None:
         """재생 직전에 실제 오디오 스트림 URL을 얻는다.
-        alt: 유튜브가 방금 받은 주소를 거부(403)했을 때 → 다른 방식(예비 클라이언트)으로 새 주소."""
+        alt: 유튜브가 방금 받은 주소를 거부(403)했을 때 → 아직 유효해 보여도 새 주소를 받음."""
         if not alt and track.stream_url and time.time() - track.resolved_at < STREAM_TTL:
             return
         if track.video_id:
@@ -171,14 +173,7 @@ class Resolver:
             target = f"ytsearch1:{track.query or track.title}"
         else:
             target = track.url
-        info = None
-        if alt and ("youtube.com" in target or target.startswith("ytsearch")):
-            try:
-                info = await self._run(self._extract, target, self._fallback_opts)
-            except Exception as e:
-                log.info("예비 방식 주소 얻기 실패 → 기본 방식으로: %s", _clean_err(e)[:120])
-        if not info:
-            info = await self._extract_stream(target)
+        info = await self._extract_stream(target)
         if info and "entries" in info:
             entries = [e for e in info["entries"] if e]
             if not entries:
@@ -194,14 +189,12 @@ class Resolver:
         if "youtube.com" in target or target.startswith("ytsearch"):
             tries.append(self._fallback_opts)
         last: Exception | None = None
+        refused: dict | None = None
         for i, opts in enumerate(tries):
             if i:
-                await asyncio.sleep(1.0 * i)
+                await asyncio.sleep(0.5 * i)
             try:
-                if i == 0 and len(tries) > 2:
-                    info = await self._hedged(target)
-                else:
-                    info = await self._run(self._extract, target, opts)
+                info = await self._run(self._extract, target, opts)
             except yt_dlp.utils.DownloadError as e:
                 last = e
                 msg = str(e)
@@ -211,37 +204,32 @@ class Resolver:
                     break   # 다시 해도 안 되는 경우
                 continue
             if info and (info.get("url") or info.get("entries")):
+                e = next((x for x in info.get("entries") or [] if x), None) if "entries" in info else info
+                if e and e.get("url") and not await self._url_ok(e["url"], e.get("http_headers")):
+                    # 유튜브가 가끔 방금 준 주소를 거부(403) → 재생을 시작했다가 멈추는 대신 미리 확인하고 새로 받음
+                    log.info("받은 스트림 주소를 유튜브가 거부 → 새로 받기 (%d/%d): %s", i + 1, len(tries), target)
+                    refused = refused or info
+                    continue
                 if i:
                     log.info("스트림 얻기 성공 (%d번째 시도)", i + 1)
                 return info
+        if refused is not None:
+            return refused   # 확인은 실패했지만 일단 써 봄 (재생 쪽에서 한 번 더 새로 받음)
         if last is not None:
             raise ResolveError(_clean_err(last)) from last
         raise ResolveError("오디오 스트림을 찾지 못했어요.")
 
-    async def _hedged(self, target: str) -> dict:
-        """기본 방식은 보통 1~2초지만 가끔 20초 넘게 걸린다. HEDGE_AFTER초 안에 안 끝나면
-        예비 방식(android_vr, 늘 1초 안팎)도 같이 돌려서 먼저 끝난 쪽을 쓴다."""
-        main = asyncio.ensure_future(self._run(self._extract, target, self._full_opts))
-        # 검색은 원래 2~3초 걸리므로 조금 더 기다렸다가
-        done, _ = await asyncio.wait({main}, timeout=HEDGE_AFTER + (1.5 if target.startswith("ytsearch") else 0))
-        if done:
-            return main.result()
-        t0 = time.monotonic()
-        alt = asyncio.ensure_future(self._run(self._extract, target, self._fallback_opts))
-        pending: set = {main, alt}
-        err: BaseException | None = None
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for f in done:
-                e = f.exception()
-                if e is None and f.result():
-                    for p in pending:   # 늦게 끝나는 쪽 오류는 조용히 버림
-                        p.add_done_callback(lambda x: x.cancelled() or x.exception())
-                    if f is alt:
-                        log.info("스트림 주소: 기본 방식이 늦어서 예비 방식 사용 (+%.1f초)", time.monotonic() - t0)
-                    return f.result()
-                err = e or err
-        raise err or ResolveError("오디오 스트림을 찾지 못했어요.")
+    @staticmethod
+    async def _url_ok(url: str, headers: dict | None) -> bool:
+        """유튜브 스트림 주소가 실제로 열리는지 2바이트만 받아 확인 (보통 0.1~0.3초). 확인 자체가 안 되면 통과."""
+        if "googlevideo.com" not in url:
+            return True
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as s:
+                async with s.get(url, headers={**(headers or {}), "Range": "bytes=0-1"}) as r:
+                    return r.status not in (401, 403, 410)
+        except Exception:
+            return True
 
     async def warm_loop(self, every: float = 1200.0) -> None:
         """유튜브 재생기 해석(JS 풀이)은 가끔 10초 넘게 걸린다. 미리 주기적으로 해 둬서 곡 신청 때는 안 걸리게."""
